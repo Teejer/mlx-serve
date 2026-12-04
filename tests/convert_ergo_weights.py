@@ -248,13 +248,21 @@ def main():
               f"{total/1e9:.1f} GB already written", flush=True)
 
     buf, buf_bytes = {}, 0
-    n_cal = n_uncal = n_skip = 0
+    # The provenance counters live in the manifest, not only in this process. A
+    # resumed run otherwise rewrites ergo-quant.json from zero and claims nothing
+    # was calibrated — the misleading record the house refuses to allow, and the
+    # one thing that would hide a build that silently lost its imatrix.
+    n_cal = int(st.get("calibrated", 0))
+    n_uncal = int(st.get("uncalibrated", 0))
+    n_skip = int(st.get("consumed_scales", 0))
     verify_fail = []
     t0 = time.time()
 
     def persist():
         state_path.write_text(json.dumps({"done": sorted(done), "shards": part,
-                                          "total": total, "out_map": out_map}, indent=1))
+                                          "total": total, "out_map": out_map,
+                                          "calibrated": n_cal, "uncalibrated": n_uncal,
+                                          "consumed_scales": n_skip}, indent=1))
 
     def flush():
         nonlocal part, buf, buf_bytes
