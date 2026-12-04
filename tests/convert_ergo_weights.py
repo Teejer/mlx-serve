@@ -375,6 +375,27 @@ def main():
             print(f"  VERIFY FAIL {nk}: geometry solves to {solved}, allocated {want}")
         raise SystemExit(f"{len(verify_fail)} weights would not resolve to their allocated width")
 
+    # Every source tensor must be accounted for. A quantizable weight absent from the
+    # allocation is SKIPPED silently above (`if name not in alloc: continue`), which
+    # yields a pack that loads and is missing weights — and measure/allocate/convert
+    # are three separate invocations, so nothing structurally guarantees they saw the
+    # same source. Assert the accounting instead of trusting it.
+    expected = set()
+    for name in weight_map:
+        cls, quantizable, _ = classify(name)
+        if cls == "mxfp4_scale":
+            continue                              # consumed by the dequant
+        if quantizable and name in alloc:
+            base = name[:-len(".weight")] if name.endswith(".weight") else name
+            expected |= {base + ".weight", base + ".scales", base + ".biases"}
+        else:
+            expected.add(name)
+    unaccounted = expected - set(out_map)
+    if unaccounted:
+        raise SystemExit(f"{len(unaccounted)} tensors never reached the pack, e.g. "
+                         f"{sorted(unaccounted)[:5]} — the allocation and the source "
+                         f"disagree; refusing to write an incomplete index")
+
     (dst / "model.safetensors.index.json").write_text(json.dumps(
         {"metadata": {"total_size": total}, "weight_map": out_map}, indent=1))
 
