@@ -1,0 +1,127 @@
+# ergo — Amazon Ergo 1.1T MoE
+
+Shared rules live in `src/plugins/AGENTS.md`. This folder's own rules, and everything
+about Ergo that was established from the checkpoint rather than assumed.
+
+## Status
+
+| piece | state |
+|---|---|
+| `config.zig` — claim + parse + derived layout | written, syntax-clean, **not yet compiled**: the build skips a folder with no `plugin.zig` |
+| `plugin.zig` — table, bill, load, forward | **not written** |
+| pack converter / allocator / imatrix collector | written and validated on real shards (`tests/convert_ergo_weights.py`, `tests/ergo_iq_allocate.py`, `tests/ergo_imatrix_collect.py`) |
+
+`config.zig` cannot be type-checked until a `plugin.zig` exists, because
+`build/plugins.zig:34` skips any folder without one. So the parse is unverified until
+the table lands — treat the tests in it as intended, not passing.
+
+## Geometry, from the real safetensors headers
+
+Not from the config JSON, which disagrees with the checkpoint in places.
+
+| | |
+|---|---|
+| total / active | 1.1056 T / 54.76 B per token |
+| layers | 64; layer 0 dense (`first_dense_intermediate_size` 32768), 63 MoE |
+| routed experts | 256 per MoE layer, top-8, `moe_intermediate_size` 4096 |
+| shared expert | `shared_intermediate_size` 8192, always on |
+| attention | `wqkv` fused `[10240, 8192]` = 64 q heads + 8 kv heads at `head_dim` 128; `wo` `[8192, 8192]` |
+| hybrid attention | global every 4th layer → 16 full, 48 sliding at window 512 |
+| vocab | 262144, `tie_word_embeddings: false` — `tok_embeddings.weight` F32 **and** `output.weight` BF16, both 2.147 B |
+| context | 1048576, `rope_theta` 1e6 |
+
+Routed bank sizes: `up_proj` packs `[256, 4096, 4096]` u8 → logical `[256, 4096, 8192]`;
+`down_proj` packs `[256, 8192, 2048]` u8 → logical `[256, 8192, 4096]`. Each is
+8.59 B parameters, 17.18 B per layer, 1.0823 T over 63 layers — 98% of the model.
+
+## Weight names: the checkpoint is NOT transformers'
+
+Of 1275 keys, exactly **one** overlaps. `tests/ergo_imatrix_collect.py:NAME_MAP` is the
+whole translation; the parts that bite:
+
+- `gate_kernel` ships `[hidden, experts]` = `[8192, 256]` against the module's
+  `[experts, hidden]` — **transposed**.
+- Both routed banks ship transposed (`is_transposed=True` on `ErgoExperts`):
+  checkpoint `[E, moe_inter, hidden]` → module `[E, hidden, moe_inter]`.
+- `attention_norm`/`ffn_norm`/`post_attention_norm`/`post_ffn_norm` map to
+  `input_layernorm`/`pre_feedforward_layernorm`/`post_attention_layernorm`/
+  `post_feedforward_layernorm` — the names do not line up positionally.
+- `post_attention_residual.scale` / `post_ffn_residual.scale` → the two
+  `ErgoResidualGate.weight`.
+- `router_bias` → `mlp.gate.e_score_correction_bias`, a **buffer**, not a parameter.
+- Bare names throughout: `tok_embeddings.weight`, `output.weight`, `norm.weight`,
+  `layers.N.*`. Needs `weight_prefix = ""` — the DeepSeek V4/V4.1 precedent at
+  `src/sdk/config/model.zig:4015`.
+
+## Traps already hit, all silent
+
+1. **The sliding window is not enforced by the mask.** transformers'
+   `create_sliding_window_causal_mask` and `create_causal_mask` both return `None`
+   here (no padding, no cache), and `sdpa_attention_forward` — the implementation that
+   resolves once the model is built — never reads `sliding_window`; `ErgoAttention`
+   passes it down and sdpa swallows it into `**kwargs`. Ergo's own
+   `eager_attention_forward` does the same. Left alone, 60 of 64 layers attend over the
+   whole sequence and nothing errors. The banded mask has to be built explicitly
+   (`tests/ergo_imatrix_collect.py:sliding_causal_mask`).
+
+2. **No norm is delta-encoded.** `ErgoRMSNorm` is `F.rms_norm(h, shape, weight, eps)` —
+   a direct multiply — and `ErgoExpertNorm` is `normalized * weight[expert_ids]`. The
+   `+1` folding the house applies to Qwen3.8/Qwen4Exp must NOT be applied here. Both
+   declare their weight `float32` and apply it in f32 before rounding to the activation
+   dtype; every norm in the checkpoint is F32 and the pack keeps it F32.
+
+3. **The experts are `relu2`, not SwiGLU.** `ErgoExperts.act_fn = ACT2FN["relu2"]`, and
+   there is no `gate_proj` — one `up_proj` then one `down_proj`. A plugin that reaches
+   for a gated MLP by habit will read a tensor that does not exist.
+
+4. **MPSGraph refuses `x @ bank[e]`** for most `e` on a bank whose storage exceeds
+   INT_MAX elements. e=0 and e=255 work; e=1..128 all fail. Non-monotonic, so it is a
+   view/offset bug in the graph compiler, not an overflow to reason around. Copying the
+   slice into its own allocation compiles fine — that is what the collector's `slab`
+   does, and the plugin's expert gather will need the same treatment.
+
+5. **`mx.quantize` returns scales/biases in the INPUT dtype.** Feeding it f32 stores
+   8 bytes per group instead of 4 and costs 67.6 GB on the routed bank alone. Cast to
+   bf16 first, and round `(s,b)` to the stored dtype before the final q.
+
+6. **`dequant_mxfp4` must collapse its broadcast.** `e.reshape(E,out,in/32,32) *
+   exp2(exp)[...,None]` is 4-D; without the final `.reshape(*e.shape)` the caller hands
+   `mx.quantize` a matrix whose last dim is 32 and dies on `group_size=64`. The bug was
+   in the original `scripts/convert_ergo_weights.py`, which had never been run.
+
+## The pack contract
+
+`tests/convert_ergo_weights.py --verify` re-solves every weight the way
+`affineParamsFromGeometry` will and refuses the build on a mismatch. What it writes:
+
+- routed banks stacked `[E, out, in*bits/32]` uint32 — the `gather_qmm` layout DSV4
+  uses — with bf16 `scales`/`biases` at `[E, out, in/gs]`.
+- The e8m0 `_scale` siblings (33.8 GB) are **consumed** by the dequant and never
+  written. They must not be counted in the dense residue.
+- `config.json`: `quantization_config` is **popped** — Ergo's source carries
+  `{"quant_method": "mxfp4"}`, and a `quantization_config` naming a `quant_method` is a
+  foreign checkpoint layout every plugin refuses. Top-level `quantization` carries the
+  dominant width plus per-tensor overrides.
+- Per-tensor bits are solved from packed geometry at load; the override map is
+  decorative for mlx-serve and load-bearing for mlx-lm.
+
+Budget that produced the current pack: 400 GB, floor 2-bit/g64, last 2 layers pinned
+4-bit/g64 (the agent-loop guard), objective `rel`. 2-bit is forced — 3-bit experts alone
+are 473 GB, leaving 14 GB of headroom on a 512 GB Ultra.
+
+## Serving envelope
+
+54.76 B active per token against 819 GB/s:
+
+| recipe | pack | GB/token | ceiling | realistic |
+|---|---|---|---|---|
+| 2-bit experts, 4-bit tail, 8-bit lm_head | 356 GB | 23.4 | 35 tok/s | 14–24 |
+| + 16 layers at 3-bit | 400 GB | 24.5 | 33 tok/s | 13–23 |
+| bf16 tail | 385 GB | 53.8 | 15 tok/s | 6–11 |
+
+KV is cheap because of the hybrid attention: 16 global layers at 64 KB/token, plus a
+512-row local ring. 8.6 GB at 128K, 68.7 GB at the full 1M.
+
+`Amazon-FMR/Ergo-dspark` (6.5 GB, `DSparkDraftModel`, 5 layers, taps target layers
+1/16/31/46/61) is the speculative-decoding draft. With 55 B active it is the obvious
+throughput lever; `Caps.exact_drafted` and the MTP/verify lanes are what it would need.
