@@ -626,4 +626,5 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 test {
     _ = config;
     _ = @import("conformance_test.zig");
+    _ = @import("parity_test.zig");
 }
