@@ -125,3 +125,54 @@ KV is cheap because of the hybrid attention: 16 global layers at 64 KB/token, pl
 `Amazon-FMR/Ergo-dspark` (6.5 GB, `DSparkDraftModel`, 5 layers, taps target layers
 1/16/31/46/61) is the speculative-decoding draft. With 55 B active it is the obvious
 throughput lever; `Caps.exact_drafted` and the MTP/verify lanes are what it would need.
+
+## Forward: the SDK surface it should be built from
+
+Surveyed, not yet written. `plugin.zig` is deliberately absent until the forward
+compiles — `build/plugins.zig:34` registers any folder that has one, and a folder
+whose `plugin.zig` does not compile fails configure for EVERY plugin in the tree, not
+just ergo. So a half-written table is worse than no table.
+
+The foundation is `src/sdk/bases/hybrid.zig`: `Hybrid(comptime spec)` yields a
+`Layer`, a `Weights`, `forward(w, shared, g, ids, run)` and a `tableForward` already
+wired to the ABI. Ergo is a hybrid model in the sense that base exists for — per-layer
+variation in attention type AND in FFN type — so the spec should carry both axes
+rather than the forward branching on layer index by hand.
+
+| Ergo component | SDK surface | note |
+|---|---|---|
+| hybrid attention, 16 global / 48 sliding @512 | `bases/hybrid.zig`, `blocks/attention/{contract,dec_attn,batched,gates}.zig` | `LayerCache.kind` already has `.sliding` and a `window` field; `config.zig` derives `layer_is_global` |
+| fused `wqkv` `[10240, 8192]` | `blocks/linear`, `Scope.project` | split 64 q heads / 8 kv heads at `head_dim` 128 AFTER the projection, as `ErgoAttention.forward` does |
+| `q_norm` / `k_norm` on head_dim 128 | `blocks/norms` | per-head, not per-hidden — they are `[128]`, applied before rope |
+| two learned residual blends | `blocks/hc/` (`hc_decode2`, `hc_prefill`) | `sigmoid(w)*branch + sqrt(1+sigmoid(w))*exp(-0.5*softplus(w))*residual`. Nearest existing machinery is `qwen4_exp`'s hcRead/hcWrite |
+| 256-expert top-8 gather, `relu2` | `blocks/moe/{contract,experts,routing,gather_qmv,decode}.zig` | `contract.Gather` is the gather_qmm contract: `geometry`/`prepare`/`run`/`reference`/`simulate`/`check`. **`relu2`, not SwiGLU** — there is no gate_proj |
+| router `gate_kernel` + `router_bias` | `blocks/moe/{router_kernel,routing}.zig` | sigmoid top-k, `routed_scaling_factor` 2.828…, bias added to scores BEFORE topk |
+| per-expert output RMS norm `[256, 8192]` | `blocks/moe/experts.zig`, `ErgoExpertNorm` | `normalized * weight[expert_ids]`, f32 weight |
+| shared expert (always on) | `blocks/moe/experts.zig` | `shared_up/down_proj` + `shared_expert_output_norm` |
+| dense layer 0, intermediate 32768 | `blocks/mlp` | `mlp_layer_types[0] == "dense"` |
+| 262144-wide head, untied | `blocks/embedding.zig` | `output.weight` is BF16 and separate from `tok_embeddings.weight` (F32) |
+| experts streamed, not resident | `Streamed.forLoad`, `moe.bindStreamed`, `Caps.experts_stream` | 338 GB of experts cannot be resident; the house rule is two SDK calls and one cap |
+
+`Caps` to set: `batches_decode`, `moe`, `long_ctx` (1M positions), and
+`experts_stream`. Leave `batch_pads_kv` at its default unless the batched tick is
+written to read each slot's own cache — the house rule is that declaring it false
+wrongly costs ~40% of batched throughput (Inkling 2: 386 vs 636 tok/s at 32 users).
+
+## Verification available before the pack exists
+
+`tests/dump_ergo_fixtures.py` builds a 4-layer Ergo exercising all four
+dense/sparse × full/sliding combinations from a seed, and writes the logits
+transformers produces. That is the oracle a Zig forward is compared against, and it
+needs no Ergo weights — so the forward can be developed and checked against it
+before the 400 GB pack is finished.
+
+`tests/verify_ergo_pack.py` (140 checks) and `tests/check_imatrix_coverage.py` are
+numpy-only and import mlx lazily, so both run on Linux: verify from archpro while
+macinf keeps its whole memory budget for the pack.
+
+## Serving envelope on 512 GB
+
+`iogpu.wired_limit_mb` is set to 499712 (488 GB). A 400 GB pack leaves 88 GB under the
+wire — 79 GB at 128K context, 71 GB at 256K, 19 GB at the full 1M. That is what makes
+400 GB the right budget here, and it is also why 3-bit experts are not an option:
+473 GB + 8.6 GB of KV leaves 6 GB of slack.
