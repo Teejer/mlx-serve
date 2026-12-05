@@ -361,6 +361,13 @@ def main():
                         got = solve_geometry(tw[1][-1], ts[1][-1], in_dim)
                         if got != (b2, g2):
                             verify_fail.append((base, got, (b2, g2)))
+            # Durably write this shard's tensors BEFORE marking it done. The buffer
+            # only flushes when full (or after the loop), so a crash between here and
+            # that flush used to lose the shard's tail: the resume skips done shards,
+            # so the lost tensors never came back. This is exactly how layer 33's
+            # seven tensors went missing on the first restart. Flushing first turns a
+            # crash in this window into a re-emit (duplicate), never a loss.
+            flush()
             done.add(shard)
             persist()
             print(f"{shard}: {time.time()-t0:.0f}s elapsed, {part} shards, "
