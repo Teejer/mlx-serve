@@ -52,6 +52,7 @@ const reluSquaredOp = @import("../../sdk/blocks/mlp/activations.zig").reluSquare
 const Resident = @import("../../sdk/weights/resident.zig").Resident;
 const WeightsStore = @import("../../sdk/weights/resident.zig").Weights;
 const loadWeights = @import("../../sdk/weights/load.zig").loadWeights;
+const quant = @import("../../sdk/quant/params.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -236,12 +237,19 @@ fn readPack(dst: *ErgoWeights, store: WeightsStore, c: *const config.Config, s: 
     var w = ErgoWeights{};
     errdefer w.deinit();
     const H = c.hidden_size;
+    // in_dim per tensor class, for the packed-geometry solve: hidden contracts the
+    // attention/shared-up/router/lm_head/embed/up-bank; moe_inter the down bank;
+    // shared_inter the shared down.
+    const SI = c.shared_intermediate_size;
+    const MI = c.moe_intermediate_size;
     const layers = try gpa.alloc(Layer, c.num_hidden_layers);
     @memset(layers, .{});
 
-    // embed + head + final norm
-    w.embed = .{ .w = try need(s, &store, "tok_embeddings.weight") };
-    w.head = .{ .w = try need(s, &store, "output.weight") };
+    // embed + head + final norm. The embedding is gather-read, so a quantized pack's
+    // 3-bit table dequantizes to dense bf16 here (embedRows' plain take is unchanged);
+    // the head is a quantized Linear (qmm handles its [vocab, hidden] orientation).
+    w.embed = .{ .w = try readEmbedDense(s, &store, "tok_embeddings", H) };
+    w.head = try readProj(s, &store, "output", H);
     w.final_norm = try need(s, &store, "norm.weight");
 
     var nb: [160]u8 = undefined;
@@ -249,8 +257,8 @@ fn readPack(dst: *ErgoWeights, store: WeightsStore, c: *const config.Config, s: 
         L.is_dense = c.layer_is_dense[i];
         L.is_global = c.layer_is_global[i];
         L.input_norm = try need(s, &store, try nm(&nb, "layers.{d}.attention_norm.weight", .{i}));
-        L.wqkv = .{ .w = try need(s, &store, try nm(&nb, "layers.{d}.attention.wqkv.weight", .{i})) };
-        L.wo = .{ .w = try need(s, &store, try nm(&nb, "layers.{d}.attention.wo.weight", .{i})) };
+        L.wqkv = try readProj(s, &store, try nm(&nb, "layers.{d}.attention.wqkv", .{i}), H);
+        L.wo = try readProj(s, &store, try nm(&nb, "layers.{d}.attention.wo", .{i}), H);
         L.q_norm = try need(s, &store, try nm(&nb, "layers.{d}.attention.q_norm.weight", .{i}));
         L.k_norm = try need(s, &store, try nm(&nb, "layers.{d}.attention.k_norm.weight", .{i}));
         L.post_attn_norm = try need(s, &store, try nm(&nb, "layers.{d}.post_attention_norm.weight", .{i}));
@@ -264,11 +272,11 @@ fn readPack(dst: *ErgoWeights, store: WeightsStore, c: *const config.Config, s: 
         } else {
             L.router = .{ .w = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.gate_kernel", .{i})) };
             L.router_bias = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.router_bias", .{i}));
-            L.up_bank = .{ .w = try needAs(s, &store, try nm(&nb, "layers.{d}.feed_forward.up_proj", .{i}), .float32) };
-            L.down_bank = .{ .w = try needAs(s, &store, try nm(&nb, "layers.{d}.feed_forward.down_proj", .{i}), .float32) };
+            L.up_bank = try readBank(s, &store, try nm(&nb, "layers.{d}.feed_forward.up_proj", .{i}), H);
+            L.down_bank = try readBank(s, &store, try nm(&nb, "layers.{d}.feed_forward.down_proj", .{i}), MI);
             L.expert_norm = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{i}));
-            L.shared_up = .{ .w = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.shared_up_proj", .{i})) };
-            L.shared_down = .{ .w = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.shared_down_proj", .{i})) };
+            L.shared_up = try readProj(s, &store, try nm(&nb, "layers.{d}.feed_forward.shared_up_proj", .{i}), H);
+            L.shared_down = try readProj(s, &store, try nm(&nb, "layers.{d}.feed_forward.shared_down_proj", .{i}), SI);
             L.shared_norm = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.shared_expert_output_norm.scale", .{i}));
         }
     }
@@ -286,7 +294,6 @@ fn readPack(dst: *ErgoWeights, store: WeightsStore, c: *const config.Config, s: 
         .eps = c.rms_norm_eps,
     };
     _ = dst;
-    _ = H;
     return w;
 }
 
@@ -313,6 +320,76 @@ fn needAs(s: ops.Stream, store: *const WeightsStore, name: []const u8, dt: mlx.m
     try mlx.check(mlx.mlx_astype(&h, a, dt, s));
     try mlx.check(mlx.mlx_array_eval(h));
     return .{ .ctx = h.ctx };
+}
+
+/// A quantized weight's three parts plus the bits/group solved from its packed
+/// geometry. `base` is the tensor stem; the pack stores `base.weight` (U32 packed),
+/// `base.scales` and `base.biases` (both bf16) when it is affine-quantized.
+const QuantTriple = struct { w: Array, sc: Array, bi: Array, qp: quant.QuantParams };
+
+/// Read `base`'s quantized triple and solve bits/group from the packed geometry at
+/// `in_dim` (the contraction dim: hidden for most, moe_inter for the down bank,
+/// shared_inter for the shared down). Null when `base.scales` is absent — a dense
+/// tensor (the fixture, or a pass-through like gate_kernel). The weight is read as
+/// U32 (never dtype-cast: it is packed nibbles), the sides as bf16.
+fn readQuantTriple(s: ops.Stream, store: *const WeightsStore, base: []const u8, in_dim: u32) !?QuantTriple {
+    var b: [3][224]u8 = .{ undefined, undefined, undefined };
+    const wname = std.fmt.bufPrint(&b[0], "{s}.weight", .{base}) catch return error.NameTooLong;
+    const scname = std.fmt.bufPrint(&b[1], "{s}.scales", .{base}) catch return error.NameTooLong;
+    const biname = std.fmt.bufPrint(&b[2], "{s}.biases", .{base}) catch return error.NameTooLong;
+    if (store.get(scname) == null) return null;
+    const w = try needAs(s, store, wname, .uint32);
+    const sc = try needAs(s, store, scname, .bfloat16);
+    const bi = try needAs(s, store, biname, .bfloat16);
+    const qp = quant.affineParamsFromGeometry(w, sc, in_dim) orelse return error.BadQuantGeometry;
+    return QuantTriple{ .w = w, .sc = sc, .bi = bi, .qp = qp };
+}
+
+/// A projection that is affine-quantized in the real pack (wqkv, wo, the shared
+/// expert, the lm_head) or dense in the fixture. `base` is the stem; the dense
+/// fallback reads `base.weight` cast to bf16.
+fn readProj(s: ops.Stream, store: *const WeightsStore, base: []const u8, in_dim: u32) !linear.Linear {
+    if (try readQuantTriple(s, store, base, in_dim)) |q| {
+        return .{ .w = q.w, .s = q.sc, .b = q.bi, .bits = q.qp.bits, .group_size = q.qp.group_size, .mode = q.qp.mode };
+    }
+    var b: [224]u8 = undefined;
+    const wname = std.fmt.bufPrint(&b, "{s}.weight", .{base}) catch return error.NameTooLong;
+    return .{ .w = try needAs(s, store, wname, .bfloat16) };
+}
+
+/// A routed expert bank. Dense (the fixture) loads f32 — `mlx_gather_mm` is
+/// float32-only in this mlxc build; quantized (the real pack) keeps the U32 bank +
+/// bf16 sides and `gatherExpertMm` runs it through `gather_qmm` on bf16 activations.
+fn readBank(s: ops.Stream, store: *const WeightsStore, base: []const u8, in_dim: u32) !Bank {
+    if (try readQuantTriple(s, store, base, in_dim)) |q| {
+        return .{ .w = q.w, .s = q.sc, .b = q.bi, .bits = q.qp.bits, .group_size = q.qp.group_size };
+    }
+    var b: [224]u8 = undefined;
+    const wname = std.fmt.bufPrint(&b, "{s}.weight", .{base}) catch return error.NameTooLong;
+    return .{ .w = try needAs(s, store, wname, .float32) };
+}
+
+/// The embedding is gather-read, and `embedRows` does a plain `take`, so a packed
+/// embedding would gather nibbles, not vectors. Dequantize it to dense bf16 at load
+/// (one-time; ~4.3 GB) so the gather is unchanged. Dense in the fixture, affine
+/// 3-bit/g128 in the real pack.
+fn readEmbedDense(s: ops.Stream, store: *const WeightsStore, base: []const u8, in_dim: u32) !Array {
+    if (try readQuantTriple(s, store, base, in_dim)) |q| {
+        defer _ = mlx.mlx_array_free(.{ .ctx = q.w.ctx });
+        defer _ = mlx.mlx_array_free(.{ .ctx = q.sc.ctx });
+        defer _ = mlx.mlx_array_free(.{ .ctx = q.bi.ctx });
+        var dense = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(dense);
+        try mlx.check(mlx.mlx_dequantize(&dense, q.w, q.sc, q.bi,
+            mlx.mlx_optional_int.some(@intCast(q.qp.group_size)),
+            mlx.mlx_optional_int.some(@intCast(q.qp.bits)),
+            "affine", .{ .ctx = null }, .{ .value = .bfloat16, .has_value = true }, s));
+        try mlx.check(mlx.mlx_array_eval(dense));
+        return .{ .ctx = dense.ctx };
+    }
+    var b: [224]u8 = undefined;
+    const wname = std.fmt.bufPrint(&b, "{s}.weight", .{base}) catch return error.NameTooLong;
+    return needAs(s, store, wname, .bfloat16);
 }
 
 // ── forward ──
@@ -596,11 +673,11 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
             try p.rand(try p.at("{s}.feed_forward.gate_kernel", .{pre}), &.{ H, E }, 0.1);
             try p.rand(try p.at("{s}.feed_forward.router_bias", .{pre}), &.{E}, 0.1);
             // dense gather layout: [E, in, out]
-            try p.rand(try p.at("{s}.feed_forward.up_proj", .{pre}), &.{ E, H, MI }, 0.1);
-            try p.rand(try p.at("{s}.feed_forward.down_proj", .{pre}), &.{ E, MI, H }, 0.1);
+            try p.rand(try p.at("{s}.feed_forward.up_proj.weight", .{pre}), &.{ E, H, MI }, 0.1);
+            try p.rand(try p.at("{s}.feed_forward.down_proj.weight", .{pre}), &.{ E, MI, H }, 0.1);
             try p.rand(try p.at("{s}.feed_forward.expert_output_norm.scale", .{pre}), &.{ E, H }, 0.1);
-            try p.rand(try p.at("{s}.feed_forward.shared_up_proj", .{pre}), &.{ H, SI }, 0.1);
-            try p.rand(try p.at("{s}.feed_forward.shared_down_proj", .{pre}), &.{ SI, H }, 0.1);
+            try p.rand(try p.at("{s}.feed_forward.shared_up_proj.weight", .{pre}), &.{ H, SI }, 0.1);
+            try p.rand(try p.at("{s}.feed_forward.shared_down_proj.weight", .{pre}), &.{ SI, H }, 0.1);
             try p.rand(try p.at("{s}.feed_forward.shared_expert_output_norm.scale", .{pre}), &.{H}, 0.1);
         }
     }

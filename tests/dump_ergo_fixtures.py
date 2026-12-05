@@ -125,11 +125,11 @@ _LAYER_FLAT = {  # suffix after "model.layers.{N}.": (flat suffix, transpose?)
     "mlp.down_proj.weight": ("feed_forward.down.weight", True),
     "mlp.gate.linear.weight": ("feed_forward.gate_kernel", True),
     "mlp.gate.e_score_correction_bias": ("feed_forward.router_bias", False),
-    "mlp.experts.up_proj": ("feed_forward.up_proj", False),
-    "mlp.experts.down_proj": ("feed_forward.down_proj", False),
+    "mlp.experts.up_proj": ("feed_forward.up_proj.weight", False),
+    "mlp.experts.down_proj": ("feed_forward.down_proj.weight", False),
     "mlp.experts.post_expert_norm.weight": ("feed_forward.expert_output_norm.scale", False),
-    "mlp.shared_experts.up_proj.weight": ("feed_forward.shared_up_proj", True),
-    "mlp.shared_experts.down_proj.weight": ("feed_forward.shared_down_proj", True),
+    "mlp.shared_experts.up_proj.weight": ("feed_forward.shared_up_proj.weight", True),
+    "mlp.shared_experts.down_proj.weight": ("feed_forward.shared_down_proj.weight", True),
     "mlp.shared_experts.norm.weight": ("feed_forward.shared_expert_output_norm.scale", False),
 }
 
