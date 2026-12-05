@@ -112,7 +112,7 @@ pub fn bindServed(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, confi
     defer arena.deinit();
     const model_type = sdk_plugin.modelTypeOf(arena.allocator(), config_json) catch return null;
     if (!served.serves(model_type)) return null;
-    log.err("[plugin] {s}: {s}; no other path serves it\n", .{ model_type, why });
+    log.err("[plugin] {s}: declined with \"{s}\"; no other path serves it\n", .{ model_type, why });
     return error.PluginDeclinedNoLegacy;
 }
 

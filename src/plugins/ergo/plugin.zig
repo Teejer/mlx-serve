@@ -267,8 +267,10 @@ fn readPack(dst: *ErgoWeights, store: WeightsStore, c: *const config.Config, s: 
         L.post_ffn_norm = try need(s, &store, try nm(&nb, "layers.{d}.post_ffn_norm.weight", .{i}));
         L.ffn_gate = try need(s, &store, try nm(&nb, "layers.{d}.post_ffn_residual.scale", .{i}));
         if (L.is_dense) {
-            L.dense_up = .{ .w = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.up.weight", .{i})) };
-            L.dense_down = .{ .w = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.down.weight", .{i})) };
+            // The dense block's MLP is affine-quantized in the real pack like every
+            // other projection: up contracts hidden, down the dense intermediate.
+            L.dense_up = try readProj(s, &store, try nm(&nb, "layers.{d}.feed_forward.up", .{i}), H);
+            L.dense_down = try readProj(s, &store, try nm(&nb, "layers.{d}.feed_forward.down", .{i}), c.first_dense_intermediate_size);
         } else {
             L.router = .{ .w = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.gate_kernel", .{i})) };
             L.router_bias = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.router_bias", .{i}));

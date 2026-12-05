@@ -122,6 +122,15 @@ def _quant_2d(name):
     w = bf16_to_f32(raw.reshape(out_dim, in_dim)) if itemsize == 2 \
         else raw.reshape(out_dim, in_dim).astype(np.float32)
     ch = _JOB["im"].get(name)
+    if name.endswith(("feed_forward.shared_up_proj", "feed_forward.shared_down_proj")):
+        # The source stores these [in, out] (the reference's _RAW_TRANSPOSED), but
+        # the pack's quantized path reads weights as [out, in_packed] (qmatmul with
+        # transpose_w). They are square here, so a missed transpose is silent: the
+        # shared expert then computes x@W instead of x@W.T in every MoE layer.
+        # The imatrix is per input channel of the ORIGINAL orientation, which is
+        # not this weight's input dim any more: quantize uncalibrated.
+        w = np.ascontiguousarray(w.T)
+        ch = None
     if ch is None or bits not in (2, 3, 4, 8):
         # `pack_bits` implements 2/3/4/8; anything else goes through mx.quantize
         # UNCALIBRATED and says so. bf16 first: mx.quantize's s/b dtype follows the
@@ -389,6 +398,11 @@ def main():
     # same source. Assert the accounting instead of trusting it.
     expected = set()
     for name in weight_map:
+        if a.layers is not None and name.startswith("layers."):
+            # --layers keeps only these layers (plus non-layer tensors); the
+            # accounting must not expect the rest of the source.
+            if int(name.split(".")[1]) not in a.layers:
+                continue
         cls, quantizable, _ = classify(name)
         if cls == "mxfp4_scale":
             continue                              # consumed by the dequant
