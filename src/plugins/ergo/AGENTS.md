@@ -27,6 +27,7 @@ Not from the config JSON, which disagrees with the checkpoint in places.
 | shared expert | `shared_intermediate_size` 8192, always on |
 | attention | `wqkv` fused `[10240, 8192]` = 64 q heads + 8 kv heads at `head_dim` 128; `wo` `[8192, 8192]` |
 | hybrid attention | global every 4th layer → 16 full, 48 sliding at window 512 |
+| rope | **sliding layers only, interleaved pairs.** The 16 full layers are NoPE |
 | vocab | 262144, `tie_word_embeddings: false` — `tok_embeddings.weight` F32 **and** `output.weight` BF16, both 2.147 B |
 | context | 1048576, `rope_theta` 1e6 |
 
@@ -88,6 +89,32 @@ whole translation; the parts that bite:
    exp2(exp)[...,None]` is 4-D; without the final `.reshape(*e.shape)` the caller hands
    `mx.quantize` a matrix whose last dim is 32 and dies on `group_size=64`. The bug was
    in the original `scripts/convert_ergo_weights.py`, which had never been run.
+
+7. **The 16 full-attention layers are NoPE.** `ErgoConfig.convert_rope_params_to_dict`
+   rewrites a flat checkpoint rope block into
+   `{"sliding_attention": {...}, "full_attention": None}`, and its own comment says why:
+   *"Flat checkpoint parameters describe sliding attention. Full attention uses no
+   position embeddings."* `ErgoRotaryEmbedding.__init__` then `continue`s past the
+   `None`, so `rope_type` holds only `sliding_attention`, and `ErgoModel.forward`'s
+   `position_embeddings.get("full_attention")` is `None` — which
+   `ErgoAttention.forward` guards with `if position_embeddings is not None`. Verified
+   against transformers 5.26: `rope_type == {'sliding_attention': 'default'}`, and a
+   `full_attention` lookup raises `KeyError`. The checkpoint stores no rope buffers at
+   all (no `inv_freq`/`cos`/`sin` tensor among the 1275 keys), so this is the trained
+   behaviour, not a default. A plugin that ropes every layer — which is what every
+   other decoder plugin does, and what `DecoderAttention` does unconditionally — gives
+   the 16 global layers a rotation the model never saw.
+
+8. **The sliding layers' rope is INTERLEAVED, and the SDK's attention cannot say so.**
+   Ergo's `rotate_half` is `x[..., ::2]` / `x[..., 1::2]` re-stacked — adjacent-pair
+   rotation, GPT-J's convention, which is mlx's `traditional=true`. Its
+   `repeat_interleave(freqs, 2)` builds the matching cos/sin. But
+   `bases/blocks/decoder_attention.zig:355` hardcodes `traditional=false` (NeoX
+   split-halves) in both `ropeAt` and `ropeDyn`, and `Geo` has no field to override
+   it. `bailing_hybrid/mla.zig:101` shows the way out — it calls `mlx_fast_rope`
+   directly with `cfg.rope_interleaved_pairs`. So Ergo's attention is a block of its
+   own, not `DecoderAttention(.{})`: it needs `traditional=true` on the 48 sliding
+   layers and no rope at all on the 16 full ones.
 
 ## The pack contract
 

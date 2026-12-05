@@ -56,6 +56,17 @@ pub const Config = struct {
     layer_is_global: []bool,
     /// Per layer: true where the FFN is the dense block (layer 0 only here).
     layer_is_dense: []bool,
+    /// Per layer: true where attention has rotary position. ONLY the sliding layers
+    /// do — `ErgoConfig.convert_rope_params_to_dict` maps `full_attention` to `None`
+    /// ("Flat checkpoint parameters describe sliding attention. Full attention uses no
+    /// position embeddings"), so the 16 global layers are NoPE. Roping them is the
+    /// mistake every other decoder plugin would make by default.
+    layer_has_rope: []bool,
+    /// The sliding layers' rope rotates ADJACENT PAIRS (`x[..., ::2]` / `x[..., 1::2]`),
+    /// which is mlx's `traditional=true`, not the NeoX split-halves `DecoderAttention`
+    /// hardcodes. Carried as a field so the forward cannot pick the wrong convention by
+    /// reaching for the shared block.
+    rope_interleaved: bool = true,
 };
 
 /// config.json as written, every field bounds-checked before use (config JSON is untrusted).
@@ -194,6 +205,8 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     errdefer gpa.free(is_global);
     const is_dense = gpa.alloc(bool, n) catch return abi.Verdict.refuse(.failed, "ergo: out of memory");
     errdefer gpa.free(is_dense);
+    const has_rope = gpa.alloc(bool, n) catch return abi.Verdict.refuse(.failed, "ergo: out of memory");
+    errdefer gpa.free(has_rope);
     // transformers derives exactly this: layer 3, 7, 11, ... are full attention
     // (`global_attention_every_n_layers: 4`), and the first `num_dense_blocks` layers
     // carry the dense FFN. Deriving it here keeps the cache layout and the forward
@@ -201,6 +214,10 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     for (0..n) |i| {
         is_global[i] = (i + 1) % r.global_attention_every_n_layers == 0;
         is_dense[i] = i < r.num_dense_blocks;
+        // The inverse of `layer_is_global`: only the sliding layers carry rotary
+        // position. `full_attention` maps to `None` in Ergo's rope_parameters, so the
+        // 16 global layers are NoPE (AGENTS.md trap 7).
+        has_rope[i] = !is_global[i];
     }
     cfg.* = .{
         .vocab_size = r.vocab_size,
@@ -221,6 +238,8 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         .moe_routed_scaling_factor = @floatCast(r.moe_routed_scaling_factor),
         .layer_is_global = is_global,
         .layer_is_dense = is_dense,
+        .layer_has_rope = has_rope,
+        .rope_interleaved = true,
     };
     p.private = cfg;
     out.* = p;
@@ -232,6 +251,7 @@ pub fn freeParsed(p: *abi.Parsed) callconv(.c) void {
         const cfg: *Config = @ptrCast(@alignCast(c));
         gpa.free(cfg.layer_is_global);
         gpa.free(cfg.layer_is_dense);
+        gpa.free(cfg.layer_has_rope);
         gpa.destroy(cfg);
     }
     p.private = null;
@@ -288,6 +308,17 @@ test "ergo config: the shipped config parses, and the hybrid/dense layout is der
         try testing.expectEqual(g, (i + 1) % 4 == 0);
     }
     try testing.expectEqual(@as(u32, 16), n_global);
+
+    // Rope is the INVERSE of global: the 16 full layers are NoPE, the 48 sliding ones
+    // carry it (AGENTS.md trap 7). Getting this backwards ropes a rotation the model
+    // never saw into a sixth of the layers, silently.
+    var n_rope: u32 = 0;
+    for (c.layer_has_rope, c.layer_is_global) |hp, g| {
+        try testing.expectEqual(hp, !g);
+        if (hp) n_rope += 1;
+    }
+    try testing.expectEqual(@as(u32, 48), n_rope);
+    try testing.expect(c.rope_interleaved);
     try testing.expect(c.layer_is_dense[0]);
     try testing.expect(!c.layer_is_dense[1]);
     var n_dense: u32 = 0;
