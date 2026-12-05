@@ -36,10 +36,13 @@ TINY = {
     "architectures": ["ErgoForCausalLM"],
     "vocab_size": 64,
     "hidden_size": 32,
-    "intermediate_size": 16,
-    "moe_intermediate_size": 16,
-    "shared_intermediate_size": 16,
-    "first_dense_intermediate_size": 32,
+    # Intermediate widths must be multiples of 64: the quantized pack groups the routed
+    # banks' input dim at 64, and config.parse refuses anything else (the same rule the
+    # conformance fixture follows). hidden 32 / head_dim 8 / 4 heads is fine as-is.
+    "intermediate_size": 64,
+    "moe_intermediate_size": 64,
+    "shared_intermediate_size": 64,
+    "first_dense_intermediate_size": 64,
     "num_dense_blocks": 1,
     "num_hidden_layers": 4,
     "num_attention_heads": 4,
@@ -95,6 +98,60 @@ def build(cfg_dict, seed):
     return cfg, model
 
 
+# The flat checkpoint mlx-serve reads is INTERNALLY INCONSISTENT about orientation:
+# `wqkv` ships [out, in] but `gate_kernel` ships [in, out]. The plugin's dense readPack
+# computes `x @ w` for every projection, so it wants [in, out] throughout. The embedding
+# table is a lookup ([vocab, hidden], no transpose) and the expert banks are [E, in, out]
+# in BOTH transformers and the dense gather, so neither is transposed. `to_flat` rewrites
+# the transformers state_dict into that orientation; the reference logits are computed
+# from the in-memory model, so this changes only the container, not the model.
+_FLAT = {  # top-level: name -> (flat name, transpose?)
+    "model.embed_tokens.weight": ("tok_embeddings.weight", False),
+    "model.norm.weight": ("norm.weight", False),
+    "lm_head.weight": ("output.weight", True),
+}
+_LAYER_FLAT = {  # suffix after "model.layers.{N}.": (flat suffix, transpose?)
+    "input_layernorm.weight": ("attention_norm.weight", False),
+    "self_attn.qkv_proj.weight": ("attention.wqkv.weight", True),
+    "self_attn.o_proj.weight": ("attention.wo.weight", True),
+    "self_attn.q_norm.weight": ("attention.q_norm.weight", False),
+    "self_attn.k_norm.weight": ("attention.k_norm.weight", False),
+    "post_attention_layernorm.weight": ("post_attention_norm.weight", False),
+    "pre_feedforward_layernorm.weight": ("ffn_norm.weight", False),
+    "post_feedforward_layernorm.weight": ("post_ffn_norm.weight", False),
+    "attention_residual_gate.weight": ("post_attention_residual.scale", False),
+    "feedforward_residual_gate.weight": ("post_ffn_residual.scale", False),
+    "mlp.up_proj.weight": ("feed_forward.up.weight", True),
+    "mlp.down_proj.weight": ("feed_forward.down.weight", True),
+    "mlp.gate.linear.weight": ("feed_forward.gate_kernel", True),
+    "mlp.gate.e_score_correction_bias": ("feed_forward.router_bias", False),
+    "mlp.experts.up_proj": ("feed_forward.up_proj", False),
+    "mlp.experts.down_proj": ("feed_forward.down_proj", False),
+    "mlp.experts.post_expert_norm.weight": ("feed_forward.expert_output_norm.scale", False),
+    "mlp.shared_experts.up_proj.weight": ("feed_forward.shared_up_proj", True),
+    "mlp.shared_experts.down_proj.weight": ("feed_forward.shared_down_proj", True),
+    "mlp.shared_experts.norm.weight": ("feed_forward.shared_expert_output_norm.scale", False),
+}
+
+
+def to_flat(sd):
+    import re
+    out = {}
+    for name, t in sd.items():
+        m = re.match(r"^model\.layers\.(\d+)\.(.*)$", name)
+        if m:
+            flat_suffix, tr = _LAYER_FLAT.get(m.group(2)) or (None, None)
+            if flat_suffix is None:
+                raise KeyError(f"to_flat: unmapped layer tensor {name}")
+            out[f"layers.{m.group(1)}.{flat_suffix}"] = (t.T if tr else t).contiguous().clone()
+        elif name in _FLAT:
+            flat_name, tr = _FLAT[name]
+            out[flat_name] = (t.T if tr else t).contiguous().clone()
+        else:
+            raise KeyError(f"to_flat: unmapped tensor {name}")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -113,7 +170,13 @@ def main():
 
     from safetensors.torch import save_file
     sd = {k: v.contiguous().clone() for k, v in model.state_dict().items()}
-    save_file(sd, str(out / "model.safetensors"), metadata={"format": "pt"})
+    # The plugin's loadWeights reads `model.safetensors`, so that is the FLAT pack
+    # (readPack orientation). The transformers-named copy is kept beside it for
+    # debugging only; the reference logits come from the in-memory model either way.
+    flat = to_flat(sd)
+    save_file(flat, str(out / "model.safetensors"), metadata={"format": "pt"})
+    save_file(sd, str(out / "model.transformers.safetensors"), metadata={"format": "pt"})
+    print(f"  flat pack: {len(flat)} tensors (readPack orientation)")
     (out / "config.json").write_text(json.dumps(TINY, indent=1) + "\n")
     (out / "generation_config.json").write_text(
         json.dumps({"temperature": 1.0, "top_p": 1.0, "eos_token_id": 1}, indent=1) + "\n")
