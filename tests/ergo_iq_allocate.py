@@ -141,7 +141,12 @@ def classify(name):
         return "dense", False, False                        # q_norm / k_norm
     if ".feed_forward." in name:
         if name.endswith("gate_kernel"):
-            return "router", True, True                     # PINNED: routing decisions
+            # DENSE, not quantized. The router picks the top-k experts, so its 4-bit
+            # quantization was a routing-quality risk — and it was uncalibrated (absent
+            # from the imatrix, so it missed the whole measure/allocate pipeline and got
+            # a default width). At ~1 MB/layer, dense bf16 at source precision is cheap
+            # insurance; the dequantized 4-bit values were never the original anyway.
+            return "router", False, False
         if name.endswith(("shared_up_proj", "shared_down_proj")):
             return "shared_expert", True, False
         if name.endswith(("feed_forward.up.weight", "feed_forward.down.weight")):

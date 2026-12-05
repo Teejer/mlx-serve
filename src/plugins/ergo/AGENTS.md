@@ -154,13 +154,14 @@ forward code. Three tensor classes:
 2. **Routed banks** (`up_proj`, `down_proj`): `[E, out, in*bits/32]` U32 +
    scales/biases `[E, out, in/gs]`, the `gather_qmm` layout. Same treatment; the Bank
    carries `qp`. The forward's `expertMmLocal` already reads them.
-3. **`gate_kernel`** — the one exception. The router contracts over hidden (8192), but
-   the pack stores it `[8192, 256]` quantized along the EXPERTS axis (scales `[8192,4]`),
-   while `qmm` wants `[out, in]` along `in`. Dequantize to dense at load
-   (`(q - bias) * scale` per group) → dense `[8192, 256]`. The router is ~1 MB/layer;
-   dense is cheap and correct. It is also 4-bit and **uncalibrated** (absent from the
-   imatrix), so dequant recovers the stored values exactly but the precision was spent
-   at convert time — a routing-quality risk to revisit if output degrades.
+3. **`gate_kernel`** — now **dense in the pack**. It shipped 4-bit quantized along
+   the EXPERTS axis while the router contracts over hidden (8192) and `qmm` wants
+   `[out, in]` along `in`, and it was uncalibrated (absent from the imatrix) — a
+   routing-quality risk. Re-converted dense: `classify` returns it non-quantizable, so
+   the converter passes it through at source BF16 `[8192, 256]` (~1 MB/layer, ~268 MB
+   total). The load path reads it as a dense Linear exactly like the norms/gates — no
+   dequant, no axis fix. (`alloc-dense-router.json` is the allocation with the 63
+   gate_kernel entries stripped, so `config.json`'s quantization section stays honest.)
 
 Norms / gates / `router_bias` are pass-through dense, as today. Bits/group_size come
 from packed geometry, not `config.json`'s `quantization` overrides (decorative for
