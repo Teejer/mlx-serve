@@ -10,7 +10,7 @@ about Ergo that was established from the checkpoint rather than assumed.
 | `config.zig` — claim + parse + derived layout | written, compiled, conformance green |
 | `plugin.zig` — table, bill, dense load, forward | written; conformance green (prefill/decode/verify finite `[rows,vocab]`), **parity-verified** against the transformers 5.26 reference (`parity_test.zig`: argmax match, max&#124;diff&#124; ~0) |
 | pack converter / allocator / imatrix collector | written and validated; the 400 GB pack at `/Volumes/NVME/ergo/Ergo-1.1T-MLX-iQ400` is **PACK VERIFIED** (4424 checks, 0 failures) |
-| quantized load path (the real pack) | **not written** — the next step; plan below |
+| quantized load path (the real pack) | written and **verified end-to-end on a quantized fixture** (`6029c0a1`: the quantized path is taken, the forward runs on quantized weights, and a dequantize-isolation check proves the deviation is quantization noise, not wiring). The real 400 GB load is the remaining unexercised step. |
 | batched decode tick | not written; `batches_decode` undeclared (caps and the base agree) |
 
 The forward is dense-only: it reads a dense pack (the conformance fixture). The real
@@ -118,6 +118,19 @@ whole translation; the parts that bite:
    directly with `cfg.rope_interleaved_pairs`. So Ergo's attention is a block of its
    own, not `DecoderAttention(.{})`: it needs `traditional=true` on the 48 sliding
    layers and no rope at all on the 16 full ones.
+
+9. **`shared_up_proj`/`shared_down_proj` are stored [in, out] and must be
+   transposed before quantizing.** They are the only quantized tensors the
+   checkpoint stores transposed (`_RAW_TRANSPOSED` in the reference), and
+   `shared_intermediate_size == hidden_size == 8192`, so the mistake is
+   completely silent: the shapes and the geometry solve stay valid and the
+   shared expert just computes `x@W` instead of `x@W.T` in every MoE layer. The
+   quantized path reads `[out, in_packed]` (`qmatmul` with `transpose_w`), so
+   the converter must transpose first. Symptom: the model loads and generates
+   without error but collapses to one token (a run of `(`). The dense path is
+   the opposite convention (`[in, out]`, plain matmul), which is why
+   `gate_kernel` stays as stored. `tests/dump_ergo_quant_fixture.py` shows the
+   expected orientation per tensor class.
 
 ## The pack contract
 
