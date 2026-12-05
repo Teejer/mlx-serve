@@ -32,6 +32,12 @@ const sdk = @import("../../sdk/root.zig");
 
 pub const model_types = [_][]const u8{"ergo"};
 
+pub const plugin = sdk.plugin.Plugin{
+    .name = "ergo",
+    .kind = .model,
+    .claims = &model_types,
+};
+
 pub const claims = sdk.claimsByType(&model_types);
 
 /// Ergo's own fields, read by its bill and its load.
@@ -52,6 +58,8 @@ pub const Config = struct {
     global_attention_every_n_layers: u32,
     local_attention_window: u32,
     moe_routed_scaling_factor: f32,
+    /// The sliding layers' rope base. The full layers are NoPE and ignore it.
+    rope_theta: f32,
     /// Per layer: true where attention is global (full), false where it slides.
     layer_is_global: []bool,
     /// Per layer: true where the FFN is the dense block (layer 0 only here).
@@ -153,10 +161,18 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         return abi.Verdict.refuse(.unsupported, "ergo: moe_routing_method is not sigmoid_topk");
     if (!(r.moe_routed_scaling_factor > 0) or !(r.moe_routed_scaling_factor < 64))
         return abi.Verdict.refuse(.failed, "ergo: moe_routed_scaling_factor out of range");
+    // The sliding layers' rope base; the full layers are NoPE. A missing or degenerate
+    // base would silently rope at 1.0 (no rotation), so refuse it.
+    if (!(r.rope_theta > 1) or !(r.rope_theta < 1e9))
+        return abi.Verdict.refuse(.failed, "ergo: rope_theta out of range");
 
     var p: abi.Parsed = .{
         .caps = .{
-            .batches_decode = true,
+            // The batched tick is not written: the base declares `batches_decode =
+            // false`, and the caps must agree — conformance runs `batched_rows`
+            // whenever the caps declare it and expects the forward to serve it.
+            // Flip both together when the batched tick lands.
+            .batches_decode = false,
             .moe = true,
             // 1M positions of context: the engine's generic cap is shorter.
             .long_ctx = true,
@@ -236,6 +252,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         .global_attention_every_n_layers = r.global_attention_every_n_layers,
         .local_attention_window = r.local_attention_window,
         .moe_routed_scaling_factor = @floatCast(r.moe_routed_scaling_factor),
+        .rope_theta = @floatCast(r.rope_theta),
         .layer_is_global = is_global,
         .layer_is_dense = is_dense,
         .layer_has_rope = has_rope,
