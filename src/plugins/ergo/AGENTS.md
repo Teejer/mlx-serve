@@ -185,6 +185,51 @@ rather than the forward branching on layer index by hand.
 written to read each slot's own cache — the house rule is that declaring it false
 wrongly costs ~40% of batched throughput (Inkling 2: 386 vs 636 tok/s at 32 users).
 
+### Why no base carries Ergo, and what a custom forward composes from
+
+Checked, not assumed. Neither shipped base fits, and the reasons are structural:
+
+- **`bases.Decoder` / `bases.Hybrid`**: their seam is the residual add, and
+  `Seam.Weights = void` (`bases/blocks/seam.zig:40,71`) — the seam is stateless.
+  Ergo's `ErgoResidualGate` needs a per-layer `[hidden]` weight *and* the residual
+  it blends with. `Seam.mid` does receive `h` (the residual) and `delta` (the
+  branch), so the blend is computable there, but there is no slot to carry the gate
+  weight into it. The base's `Layer` is `{input_norm, mixer, post_norm, mlp}` — four
+  fields, no gate.
+- **`blocks.moe.Moe`**: its expert activation is hardcoded SwiGLU (`swigluAct`,
+  `moe.zig:270`); `HiddenAct.relu_sq` exists in `blocks/mlp/activations.zig` but is
+  not wired into the block's routed path. It has no post-expert-norm slot, and its
+  shared expert is *gated or always-added* — Ergo needs always-added **plus** a
+  per-expert RMS norm (`ErgoExpertNorm`, `[256, 8192]` f32) applied per routed
+  expert before the top-k weighting.
+
+So the forward is its own, over `run_mod.tableForward`, which is generic over any
+`Base` with a `forward(w, shared, g, ids, run) !Out` and a `batches_decode` decl —
+`run.zig:run()` calls `Base.forward` and nothing else. The pieces it composes from
+all exist and are tested:
+
+| Ergo needs | primitive | note |
+|---|---|---|
+| fused `wqkv` | `blocks/linear.Linear` | one projection, split after |
+| per-head q/k norm | `Graph.rmsNorm` on `[1,S,h,hd]` | before rope, f32 weight |
+| interleaved rope | `mlx.mlx_fast_rope(..., traditional=true, ...)` | `bailing_hybrid/mla.zig:101` is the precedent; `DecoderAttention` cannot do it |
+| NoPE on the 16 full layers | skip the rope call | `Geo.nope` exists but the block applies rope unconditionally otherwise |
+| sliding band | `blocks/sliding.bandMask` / `bandOnce` | the window the mask helpers return `None` for |
+| router | `routing.hy3RoutingChain(logits, bias, k, .norm=true, .scale=routed_scaling_factor)` | **exact match**: sigmoid → +bias → topk → gather unbiased → renorm → ×scale. One deviation: it casts the weights to bf16 at the end (`routing.zig:361`); Ergo keeps them f32 (`.to(hidden_states.dtype).float()`), so re-cast or inline the chain |
+| expert gather | `moe/experts.gatherExpertMm` | pure matmul, **no activation** — the caller applies relu2 between up and down |
+| relu2 | `blocks/mlp/activations.reluSquaredOp` | `max(x,0)^2`, preserves input dtype |
+| decode gather with relu2 fused | `moe/gather_qmv.gatherQmvAct(..., act_relu2=true)` | the decode-step arm; prefill uses `sortedGather` + a separate `reluSquaredOp` |
+| shared expert | `blocks/linear.Linear` ×2 + `Graph.rmsNorm` | always added, then normed |
+| residual gate | `Graph.sigmoid` / `sqrt` / the softplus form | `sigmoid(w)*branch + sqrt(1+sigmoid(w))*exp(-0.5*softplus(w))*residual` |
+
+The conformance suite is the gate, and it is not satisfiable by a table:
+`expectForward` runs **prefill, decode, verify and batched_rows**, and
+`abi.declaresMode` returns true for the first three unconditionally, so a plugin
+that declares only `batches_decode` still has to serve prefill, decode and verify
+with finite `[rows, vocab]` logits. `conformanceFixture` must therefore be a real
+tiny pack — `tests/dump_ergo_fixtures.py`'s 4-layer Ergo is the shape, and
+`fixture.safetensors` writes F32, which is what the dense fixture path reads.
+
 ## Verification available before the pack exists
 
 `tests/dump_ergo_fixtures.py` builds a 4-layer Ergo exercising all four
