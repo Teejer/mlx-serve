@@ -230,6 +230,31 @@ with finite `[rows, vocab]` logits. `conformanceFixture` must therefore be a rea
 tiny pack — `tests/dump_ergo_fixtures.py`'s 4-layer Ergo is the shape, and
 `fixture.safetensors` writes F32, which is what the dense fixture path reads.
 
+### Graph ownership: the four verbs, and the two ways to get them wrong
+
+`Graph` is a refcounted ownership list, not an evaluator — `call`/`adopt`/`keep`/
+`drop` decide who frees what, and `deinit` frees every entry exactly once. The
+first conformance run died on two of the four wrong combinations:
+
+- **`call(f, args)` already adopts** its output into the graph. Wrapping it in
+  `adopt` again puts the *same handle* in the list twice; `deinit` then calls
+  `mlx_array_free` twice on a refcount-1 handle — a double-free that leaves any
+  `keep`ed handle dangling. (`counted()` is a no-op outside test builds, so it
+  does not save you.) A raw FFI output is the opposite: nobody owns it, so it
+  needs `adopt`, never a bare use.
+- **`keep(x)` moves a graph-owned array up**: it makes a *second* handle and
+  adds it to this graph; the original stays owned by its own graph and is freed
+  at that graph's `deinit`. That is the decoder's scope-exit pattern
+  (`decoder.zig:95`: `h = try g.keep(end.h)`). Applying `keep` to a raw FFI
+  handle instead orphans the original's reference — a leak per call, silent.
+- **`drop(x)` asserts `x` is THIS graph's** (`g.owned.remove(x)` must find it).
+  Dropping a scope-owned array through the parent trips `std.debug.assert` in
+  test builds and is a silent no-op in release — the scope's `deinit` is what
+  frees it, so the drop is never needed at a scope exit.
+
+The rule of thumb: raw FFI → `adopt`; scope → parent → `keep`; never `adopt` a
+`call` result, never `keep` a raw handle, never `drop` across graphs.
+
 ## Verification available before the pack exists
 
 `tests/dump_ergo_fixtures.py` builds a 4-layer Ergo exercising all four
