@@ -104,3 +104,113 @@ test "ergo: prefill logits match the transformers reference" {
     // moves logits by O(10), far past this.
     try std.testing.expect(max_diff < 1.0);
 }
+
+test "ergo: the quantized fixture loads through the quantized path and tracks the dense reference" {
+    const dir_z = std.c.getenv("ERGO_QUANT_REF_DIR") orelse return; // no fixture: skip
+    const ref_dir = std.mem.span(dir_z);
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The quantized fixture -> Fixture. Same two-file shape as the dense parity test;
+    // tests/dump_ergo_quant_fixture.py builds it from the dense oracle.
+    const cfg = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/config.json", .{ref_dir}), a, .limited(1 << 20));
+    const st = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/model.safetensors", .{ref_dir}), a, .limited(1 << 27));
+    const files = try a.alloc(fixture.File, 2);
+    files[0] = .{ .name = "config.json", .bytes = cfg };
+    files[1] = .{ .name = "model.safetensors", .bytes = st };
+
+    var pack = try conformance.Loaded.open(io, a, "ergo-quant-parity", &ergo.table, .{ .files = files });
+    defer pack.close();
+
+    // The quantized path must have been TAKEN, not silently fallen back to dense:
+    // a missing `.scales` sibling makes readProj/readBank return a dense weight and
+    // everything below would still pass. Assert the solved fields instead.
+    const m: *ergo.Model = @ptrCast(@alignCast(pack.model));
+    const wts = m.base.weights;
+    const mlx = @import("../../mlx/ffi.zig");
+    // lm_head: 2-bit affine, geometry-solved at load.
+    try std.testing.expect(wts.head.s.ctx != null);
+    try std.testing.expectEqual(@as(u32, 2), wts.head.bits);
+    try std.testing.expectEqual(@as(u32, 32), wts.head.group_size);
+    // attention: 4-bit affine.
+    try std.testing.expect(wts.layers[1].wqkv.s.ctx != null);
+    try std.testing.expectEqual(@as(u32, 4), wts.layers[1].wqkv.bits);
+    // routed bank: 2-bit affine (gather_qmm runs it).
+    try std.testing.expect(wts.layers[1].up_bank.s.ctx != null);
+    try std.testing.expectEqual(@as(u32, 2), wts.layers[1].up_bank.bits);
+    // embedding: dequantized to dense bf16 at load (embedRows' gather is unchanged).
+    try std.testing.expect(wts.embed.w.ctx != null);
+    try std.testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(wts.embed.w));
+
+    // The prompt the reference was driven with.
+    const ids_txt = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/input_ids.txt", .{ref_dir}), a, .limited(1 << 16));
+    var toks = std.mem.tokenizeScalar(u8, ids_txt, ' ');
+    var tokens: std.ArrayList(u32) = .empty;
+    while (toks.next()) |t| {
+        const trimmed = std.mem.trim(u8, t, " \n\r\t");
+        if (trimmed.len == 0) continue;
+        try tokens.append(a, try std.fmt.parseInt(u32, trimmed, 10));
+    }
+    const prompt: u32 = @intCast(tokens.items.len);
+    const vocab = pack.parsed.shell.vocab_size;
+
+    const slot_ids = [_]u32{0};
+    const positions = [_]u32{0};
+    var cache = try cache_ops.TestCache.init(a, pack.parsed.shell.num_hidden_layers);
+    defer cache.deinit();
+    const handles = [_]model_abi.Handle{cache.handle()};
+
+    var out: model_abi.ForwardOut = .{};
+    const v = pack.table.forward(pack.model, &.{
+        .mode = .prefill,
+        .logits = .last_row,
+        .rows = prompt,
+        .tokens = .of(tokens.items),
+        .slots = .of(&slot_ids),
+        .positions = .of(&positions),
+        .caches = .of(&handles),
+        .cache_ops = &cache_ops.ops,
+    }, &out);
+    if (!v.isOk()) {
+        std.debug.print("ergo quant parity: forward refused: {s}\n", .{v.why.slice()});
+        return error.TestUnexpectedResult;
+    }
+
+    const got = try conformance.consumeF32(a, out.logits); // [vocab]
+    try std.testing.expectEqual(vocab, got.len);
+    for (got) |g| try std.testing.expect(std.math.isFinite(g));
+
+    const ref_bytes = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/reference_logits.f32", .{ref_dir}), a, .limited(1 << 20));
+    const ref = std.mem.bytesAsSlice(f32, ref_bytes);
+    const want = ref[0..vocab];
+
+    // Cosine similarity: quantization at 2/3/4 bits perturbs the logits, but the
+    // vectors must stay close — a wrong orientation or a mis-solved group size
+    // decorrelates them (corr ~ 0) or produces NaN. The dense forward lands at
+    // ~1.0 (parity above); the quantized fixture lands at ~0.90 on this tiny model
+    // (in_dim 32 with gs 32 = ONE group per row, and 2-bit experts — the real pack's
+    // 128-groups-per-row g64 is far finer). The argmax DOES flip (flat reference
+    // logits, max prob ~0.016): that is quantization noise, not breakage. The floor
+    // separates "quantized correctly" (~0.9) from "broken" (~0).
+    var dot: f32 = 0;
+    var ng: f32 = 0;
+    var nw: f32 = 0;
+    for (got, want) |g, w| {
+        dot += g * w;
+        ng += g * g;
+        nw += w * w;
+    }
+    const corr = dot / (@sqrt(ng) * @sqrt(nw) + 1e-30);
+    var got_best: usize = 0;
+    var want_best: usize = 0;
+    for (got, 0..) |g, i| {
+        if (g > got[got_best]) got_best = i;
+    }
+    for (want, 0..) |w, i| {
+        if (w > want[want_best]) want_best = i;
+    }
+    std.debug.print("ergo quant parity: corr={d:.4} argmax got={d} want={d}\n", .{ corr, got_best, want_best });
+    try std.testing.expect(corr > 0.85);
+}
