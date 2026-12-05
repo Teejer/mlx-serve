@@ -7,13 +7,16 @@ about Ergo that was established from the checkpoint rather than assumed.
 
 | piece | state |
 |---|---|
-| `config.zig` — claim + parse + derived layout | written, syntax-clean, **not yet compiled**: the build skips a folder with no `plugin.zig` |
-| `plugin.zig` — table, bill, load, forward | **not written** |
-| pack converter / allocator / imatrix collector | written and validated on real shards (`tests/convert_ergo_weights.py`, `tests/ergo_iq_allocate.py`, `tests/ergo_imatrix_collect.py`) |
+| `config.zig` — claim + parse + derived layout | written, compiled, conformance green |
+| `plugin.zig` — table, bill, dense load, forward | written; conformance green (prefill/decode/verify finite `[rows,vocab]`), **parity-verified** against the transformers 5.26 reference (`parity_test.zig`: argmax match, max&#124;diff&#124; ~0) |
+| pack converter / allocator / imatrix collector | written and validated; the 400 GB pack at `/Volumes/NVME/ergo/Ergo-1.1T-MLX-iQ400` is **PACK VERIFIED** (4424 checks, 0 failures) |
+| quantized load path (the real pack) | **not written** — the next step; plan below |
+| batched decode tick | not written; `batches_decode` undeclared (caps and the base agree) |
 
-`config.zig` cannot be type-checked until a `plugin.zig` exists, because
-`build/plugins.zig:34` skips any folder without one. So the parse is unverified until
-the table lands — treat the tests in it as intended, not passing.
+The forward is dense-only: it reads a dense pack (the conformance fixture). The real
+400 GB pack is affine-quantized; loading it is the quantized load path below. The
+converter is crash-safe as of `93885589` (a shard's tensors flush before the resume
+state claims them).
 
 ## Geometry, from the real safetensors headers
 
@@ -136,6 +139,42 @@ Budget that produced the current pack: 400 GB, floor 2-bit/g64, last 2 layers pi
 4-bit/g64 (the agent-loop guard), objective `rel`. 2-bit is forced — 3-bit experts alone
 are 473 GB, leaving 14 GB of headroom on a 512 GB Ultra.
 
+## The quantized load path (the next step)
+
+The forward already runs quantized weights — `Linear.matmul` (`qmatmulBits`) runs an
+affine pack once `s`/`b`/`bits`/`group_size` are set, and `gatherExpertMm` runs a
+quantized bank once `bank.s.ctx != null`. So this is a `readPack` change, not new
+forward code. Three tensor classes:
+
+1. **Linear weights** (`wqkv`, `wo`, `shared_up_proj`, `shared_down_proj`): `weight`
+   U32 `[out, in*bits/32]` + `scales`/`biases` BF16 `[out, in/gs]`, quantized along
+   `in`. Read all three, resolve `bits`/`group_size` from the packed geometry
+   (`affineParamsFromGeometry`, `src/sdk/quant/params.zig` — the converter's
+   `solve_geometry` is its mirror), set `Linear.{w,s,b,bits,group_size,mode=.affine}`.
+2. **Routed banks** (`up_proj`, `down_proj`): `[E, out, in*bits/32]` U32 +
+   scales/biases `[E, out, in/gs]`, the `gather_qmm` layout. Same treatment; the Bank
+   carries `qp`. The forward's `expertMmLocal` already reads them.
+3. **`gate_kernel`** — the one exception. The router contracts over hidden (8192), but
+   the pack stores it `[8192, 256]` quantized along the EXPERTS axis (scales `[8192,4]`),
+   while `qmm` wants `[out, in]` along `in`. Dequantize to dense at load
+   (`(q - bias) * scale` per group) → dense `[8192, 256]`. The router is ~1 MB/layer;
+   dense is cheap and correct. It is also 4-bit and **uncalibrated** (absent from the
+   imatrix), so dequant recovers the stored values exactly but the precision was spent
+   at convert time — a routing-quality risk to revisit if output degrades.
+
+Norms / gates / `router_bias` are pass-through dense, as today. Bits/group_size come
+from packed geometry, not `config.json`'s `quantization` overrides (decorative for
+mlx-serve, load-bearing for mlx-lm).
+
+**Streaming**: 400 GB fits under the 488 GB wire limit with ~88 GB spare, so a resident
+load is viable; leave `experts_stream` undeclared until a pack that does not fit (or a
+tighter memory target) needs it — `expectStreamedExperts` gates that path once declared.
+
+**Testing**: the dense fixture stays for conformance/parity. The quantized path needs a
+quantized pack to load — the real 400 GB (slow) or a small quantized fixture (the
+conformance suite's `quantizeExperts` shows the machinery). The tightest loop is a
+quantized fixture whose logits are checked against the dense fixture's.
+
 ## Serving envelope
 
 54.76 B active per token against 819 GB/s:
@@ -155,10 +194,14 @@ throughput lever; `Caps.exact_drafted` and the MTP/verify lanes are what it woul
 
 ## Forward: the SDK surface it should be built from
 
-Surveyed, not yet written. `plugin.zig` is deliberately absent until the forward
-compiles — `build/plugins.zig:34` registers any folder that has one, and a folder
-whose `plugin.zig` does not compile fails configure for EVERY plugin in the tree, not
-just ergo. So a half-written table is worse than no table.
+Written, and green: conformance (prefill/decode/verify finite `[rows,vocab]`) and
+parity against the transformers 5.26 reference. It is a **custom forward over
+`run_mod.tableForward`**, not a hybrid-based one — see "Why no base carries Ergo"
+below for why neither `Decoder` nor `Hybrid` fits (stateless seam; hardcoded SwiGLU).
+The compile-safety rule still governed the build: `build/plugins.zig:34` registers any
+folder that has a `plugin.zig`, and one that does not compile fails configure for EVERY
+plugin in the tree, not just ergo — so the forward stayed out of the tree until it
+compiled. The survey below is the SDK surface it draws on.
 
 The foundation is `src/sdk/bases/hybrid.zig`: `Hybrid(comptime spec)` yields a
 `Layer`, a `Weights`, `forward(w, shared, g, ids, run)` and a `tableForward` already
