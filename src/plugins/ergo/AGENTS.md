@@ -215,7 +215,7 @@ all exist and are tested:
 | interleaved rope | `mlx.mlx_fast_rope(..., traditional=true, ...)` | `bailing_hybrid/mla.zig:101` is the precedent; `DecoderAttention` cannot do it |
 | NoPE on the 16 full layers | skip the rope call | `Geo.nope` exists but the block applies rope unconditionally otherwise |
 | sliding band | `blocks/sliding.bandMask` / `bandOnce` | the window the mask helpers return `None` for |
-| router | `routing.hy3RoutingChain(logits, bias, k, .norm=true, .scale=routed_scaling_factor)` | **exact match**: sigmoid → +bias → topk → gather unbiased → renorm → ×scale. One deviation: it casts the weights to bf16 at the end (`routing.zig:361`); Ergo keeps them f32 (`.to(hidden_states.dtype).float()`), so re-cast or inline the chain |
+| router | `routing.hy3RoutingChain(logits, bias, k, .norm=true, .scale=routed_scaling_factor)` | **exact match, verified against `modeling_ergo.py:377-392`**: sigmoid → +bias → topk → gather unbiased → renorm `/(sum+1e-20)` → ×scale → bf16 round-trip. The chain's final bf16 cast (`routing.zig:361`) is NOT a deviation — Ergo ends with `.to(hidden_states.dtype).float()`, the same rounding (an earlier note here claimed Ergo keeps f32; it does not) |
 | expert gather | `moe/experts.gatherExpertMm` | pure matmul, **no activation** — the caller applies relu2 between up and down |
 | relu2 | `blocks/mlp/activations.reluSquaredOp` | `max(x,0)^2`, preserves input dtype |
 | decode gather with relu2 fused | `moe/gather_qmv.gatherQmvAct(..., act_relu2=true)` | the decode-step arm; prefill uses `sortedGather` + a separate `reluSquaredOp` |
