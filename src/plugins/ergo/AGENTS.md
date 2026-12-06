@@ -330,3 +330,9 @@ macinf keeps its whole memory budget for the pack.
 wire — 79 GB at 128K context, 71 GB at 256K, 19 GB at the full 1M. That is what makes
 400 GB the right budget here, and it is also why 3-bit experts are not an option:
 473 GB + 8.6 GB of KV leaves 6 GB of slack.
+
+Measured, not estimated: a 464.9 GB pack (434 GiB resident) loads its 128 shards, then
+the process is SIGKILLed at the wired limit before it serves (twice, with the machine
+otherwise idle). 403 GB serves fine. The practical ceiling is ~440 GB of pack: the
+runtime adds ~15 GB (8 GB MLX buffer pool, KV slots, the dense embedding) on top of the
+weights, so budget pack_size + 15 GB <= 480 GB.
