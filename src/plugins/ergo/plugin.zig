@@ -398,7 +398,12 @@ fn readEmbedDense(s: ops.Stream, store: *const WeightsStore, base: []const u8, i
 
 fn ergoForward(w: *const ErgoWeights, shared: *const block.Shared, g: *Graph, ids: Array, run: run_mod.Run) !run_mod.Out {
     var c = run.ctx(g, shared);
-    var h = try run.input(g, try embedRows(g, &w.embed, ids), ids);
+    // The reference keeps the residual stream in f32 end-to-end (embeddings f32,
+    // the gates mix in f32) and only the BRANCHES run in the checkpoint dtype:
+    // `h = norm(x).astype(branch_dtype)`, then the branch, then
+    // `post_norm(branch.astype(f32))` into a f32 gate. Keeping h bf16 here
+    // rounded every layer's residual to 8 mantissa bits, which compounds over 64.
+    var h = try g.astype(try run.input(g, try embedRows(g, &w.embed, ids), ids), .float32);
     const eps = shared.eps;
 
     for (w.layers, 0..) |*L, i| {
@@ -408,15 +413,15 @@ fn ergoForward(w: *const ErgoWeights, shared: *const block.Shared, g: *Graph, id
         c.layer = @intCast(i);
 
         const residual = h;
-        const normed = try lg.rmsNorm(h, L.input_norm, eps);
+        const normed = try lg.astype(try lg.rmsNorm(h, L.input_norm, eps), .bfloat16);
         const attn = try attention(L, &c, normed, w.geo);
-        const attn_normed = try lg.rmsNorm(attn, L.post_attn_norm, eps);
+        const attn_normed = try lg.rmsNorm(try lg.astype(attn, .float32), L.post_attn_norm, eps);
         h = try residualGate(&lg, L.attn_gate, attn_normed, residual);
 
         const residual2 = h;
-        const normed2 = try lg.rmsNorm(h, L.pre_ffn_norm, eps);
+        const normed2 = try lg.astype(try lg.rmsNorm(h, L.pre_ffn_norm, eps), .bfloat16);
         const ffn = if (L.is_dense) try denseFfn(L, &lg, normed2) else try moeFfn(L, &c, normed2, w.geo);
-        const ffn_normed = try lg.rmsNorm(ffn, L.post_ffn_norm, eps);
+        const ffn_normed = try lg.rmsNorm(try lg.astype(ffn, .float32), L.post_ffn_norm, eps);
         h = try residualGate(&lg, L.ffn_gate, ffn_normed, residual2);
 
         // Move h into the parent graph; the layer scope's deinit frees its own refs
@@ -427,7 +432,7 @@ fn ergoForward(w: *const ErgoWeights, shared: *const block.Shared, g: *Graph, id
         try run.capture(g, @intCast(i), h);
     }
 
-    const final = try g.rmsNorm(h, w.final_norm, eps);
+    const final = try g.astype(try g.rmsNorm(h, w.final_norm, eps), .bfloat16);
     return run.finish(g, &c, final, HeadBlock, &w.head);
 }
 
@@ -456,8 +461,10 @@ fn residualGate(g: *Graph, gate_w: Array, branch: Array, residual: Array) !Array
     const rg1 = try g.sqrt(try g.add(one, bg));
     const rg2 = try g.exp(try g.mulScalar(sp, -0.5));
     const rg = try g.mul(rg1, rg2);
-    const out = try g.add(try g.mul(bg, branch), try g.mul(rg, try g.astype(residual, .float32)));
-    return g.keep(try g.astype(out, .bfloat16));
+    const out = try g.add(try g.mul(bg, try g.astype(branch, .float32)), try g.mul(rg, try g.astype(residual, .float32)));
+    // The reference's gates mix in f32 and the residual stream never leaves f32;
+    // rounding here is what the bf16 residual stream used to do every layer.
+    return g.keep(out);
 }
 
 fn softplus(g: *Graph, x: Array) !Array {
@@ -571,8 +578,10 @@ fn moeFfn(L: *const Layer, c: *Ctx, x: Array, geo: Geo) !Array {
     const hidden: c_int = D;
 
     // router: sigmoid -> +bias -> topk -> gather unbiased -> renorm -> xscale
-    const x2 = try g.reshape(x, &.{ N, D });
-    const logits = try L.router.forward(g, x2); // [N, experts]
+    // The reference computes the logits in f32 (`x.astype(f32) @ W.astype(f32).T`)
+    // even though the branch runs in the checkpoint dtype.
+    const x2 = try g.astype(try g.reshape(x, &.{ N, D }), .float32);
+    const logits = try g.matmul(x2, try g.astype(L.router.w, .float32)); // [N, experts]
     const r = try routing.hy3RoutingChain(logits, L.router_bias, K, true, geo.routed_scaling, g.s);
     const inds = try g.adopt(r.inds); // [N, K]
     const scores = try g.adopt(r.norm_scores); // [N, K]
