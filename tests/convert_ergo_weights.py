@@ -162,10 +162,12 @@ def _quant_bank_expert(task):
             w = data[name + ".weight"]
             s = data[name + ".scales"]
             b = data[name + ".biases"]
+            # staged scales/biases are raw bf16 bits in U16 tensors; the pack
+            # stores them as BF16, which is what the plugin reads
             return [(e0 + i, bits, gs, True,
                      (("U32", w[e0 + i].shape, w[e0 + i].tobytes()),
-                      ("U16", s[e0 + i].shape, s[e0 + i].tobytes()),
-                      ("U16", b[e0 + i].shape, b[e0 + i].tobytes())))
+                      ("BF16", s[e0 + i].shape, s[e0 + i].tobytes()),
+                      ("BF16", b[e0 + i].shape, b[e0 + i].tobytes())))
                     for i in range(n_e)]
     path, dtype, shape, off, _ = _JOB["headers"][name]
     s_path, _, s_shape, s_off, _ = _JOB["headers"][name + "_scale"]
@@ -404,6 +406,16 @@ def main():
             flush()
             done.add(shard)
             persist()
+            # Consumed GPTQ stage files are large (7 GB per layer): drop a layer's
+            # file as soon as both its banks are out, or stage + pack cannot share
+            # the disk.
+            if a.gptq_stage:
+                for lf in sorted(a.gptq_stage.glob("layers.*.safetensors")):
+                    li = lf.name.split(".")[1]
+                    keys = [f"layers.{li}.feed_forward.up_proj.weight",
+                            f"layers.{li}.feed_forward.down_proj.weight"]
+                    if all(k in out_map or k in buf for k in keys):
+                        lf.unlink()
             print(f"{shard}: {time.time()-t0:.0f}s elapsed, {part} shards, "
                   f"{total/1e9:.1f} GB out", flush=True)
     finally:
