@@ -127,17 +127,48 @@ def _attach(name, shape, dtype):
     return np.ndarray(shape, dtype=np.dtype(dtype), buffer=shm.buf), shm
 
 
+def _bf16_bits(x):
+    """f32 -> bf16 bits, round-to-nearest-even (MLX's cast)."""
+    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def _numpy_affine(W, bits, gs):
+    """f32 [out,in] -> packed u32, bf16 scale bits, bf16 bias bits (group-wise)."""
+    out, inn = W.shape
+    Wg = W.reshape(out, inn // gs, gs)
+    mx_ = Wg.max(-1)
+    mn = Wg.min(-1)
+    scale = np.where((mx_ - mn) == 0, 1e-8, (mx_ - mn) / (2**bits - 1)).astype(np.float32)
+    q = np.clip(np.rint((Wg - mn[..., None]) / scale[..., None]), 0, 2**bits - 1).astype(np.uint32)
+    qf = (q * scale[..., None] + mn[..., None]).reshape(out, inn)
+    # pack along the input dim exactly like mlx: a little-endian bitstream, so
+    # 3-bit values cross u32 word boundaries
+    q = q.reshape(out, inn)
+    if 32 % bits == 0:
+        v = 32 // bits
+        packed = np.zeros((out, inn // v), dtype=np.uint32)
+        for j in range(v):
+            packed |= q.reshape(out, -1, v)[..., j] << (j * bits)
+    else:
+        bitarr = np.zeros((out, inn * bits), dtype=np.uint8)
+        for k in range(bits):
+            bitarr[:, k::bits] = (q >> k) & 1
+        packed = np.packbits(bitarr, axis=1, bitorder="little").view(np.uint32).reshape(out, -1)
+    return packed, _bf16_bits(scale), _bf16_bits(mn)
+
+
 def _gptq_worker(task):
-    """One expert, numpy only (the pool is forked from a clean pre-torch parent)."""
+    """One expert, numpy only: never touches torch, MLX or Metal."""
     h_name, h_shape, w_name, w_shape, s_name, s_shape, bits, gs, pos, e = task
     H3, sh1 = _attach(h_name, h_shape, "float32")
     W8, sh2 = _attach(w_name, w_shape, "uint8")
     S8, sh3 = _attach(s_name, s_shape, "uint8")
     W = dequant_mxfp4_np(W8[e][None], S8[e][None])[0]
     Q = gptq_quant(W, H3[pos], bits, gs)
-    tri = _affine_triple(Q, bits, gs)
+    pw, ps, pb = _numpy_affine(Q, bits, gs)
     sh1.close(); sh2.close(); sh3.close()
-    return e, tri
+    return e, (pw, ps, pb)
 
 
 def gptq_bank(w_blk, w_sc, Hs, bits, gs, pool):
@@ -149,16 +180,21 @@ def gptq_bank(w_blk, w_sc, Hs, bits, gs, pool):
     from multiprocessing import shared_memory
     E = w_blk.shape[0]
     experts = sorted(Hs)
-    Hs_stack = np.stack([Hs[e] for e in experts]).astype(np.float32)
     segs = []
-    def put(arr):
-        shm = shared_memory.SharedMemory(create=True, size=arr.nbytes)
-        np.ndarray(arr.shape, dtype=arr.dtype, buffer=shm.buf)[:] = arr
+    def new_seg(shape, dtype):
+        nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
+        shm = shared_memory.SharedMemory(create=True, size=nbytes)
         segs.append(shm)
-        return shm.name, arr.shape
-    h_name, h_shape = put(Hs_stack)
-    w_name, w_shape = put(np.ascontiguousarray(w_blk))
-    s_name, s_shape = put(np.ascontiguousarray(w_sc))
+        return shm, np.ndarray(shape, dtype=dtype, buffer=shm.buf)
+    h_shape = (len(experts),) + Hs[experts[0]].shape
+    h_shm, h_buf = new_seg(h_shape, np.float32)
+    for pos, e in enumerate(experts):  # fill without a second 68 GB stack
+        h_buf[pos] = Hs[e]
+    w_shm, w_buf = new_seg(w_blk.shape, np.uint8)
+    w_buf[:] = w_blk
+    s_shm, s_buf = new_seg(w_sc.shape, np.uint8)
+    s_buf[:] = w_sc
+    h_name, w_name, s_name = h_shm.name, w_shm.name, s_shm.name
     tasks = [(h_name, h_shape, w_name, w_shape, s_name, s_shape, bits, gs, pos, e)
              for pos, e in enumerate(experts)]
     if pool is not None:
@@ -171,11 +207,11 @@ def gptq_bank(w_blk, w_sc, Hs, bits, gs, pool):
     for e in range(E):
         if e not in res:
             W = dequant_mxfp4_np(w_blk[e][None], w_sc[e][None])[0]
-            res[e] = _affine_triple(W, bits, gs)
+            res[e] = _numpy_affine(W, bits, gs)
         w, s, b = res[e]
-        ws.append(np.frombuffer(w[2], dtype=np.uint32).reshape(w[1]))
-        ss.append(np.frombuffer(s[2], dtype=np.uint16).reshape(s[1]))
-        bs.append(np.frombuffer(b[2], dtype=np.uint16).reshape(b[1]))
+        ws.append(w)
+        ss.append(s)
+        bs.append(b)
     # U16 for the bf16 scales/biases: safetensors.numpy cannot read BF16 back, and
     # the converter only forwards the raw bytes.
     return (("U32", np.stack(ws).shape, np.stack(ws).tobytes()),
