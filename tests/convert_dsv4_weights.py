@@ -74,7 +74,9 @@ def build_e4m3_lut():
 def build_e8m0_lut():
     """256-entry f32 LUT for float8_e8m0fnu: 2^(code-127), NaN at 255."""
     codes = np.arange(256, dtype=np.float32)
-    lut = np.exp2(codes - 127.0).astype(np.float32)
+    # 255 is the NaN code: exp2(128) would overflow f32 (and warn) before we
+    # overwrite it, so clamp the exponent and set the entry explicitly.
+    lut = np.exp2(np.clip(codes - 127.0, -127.0, 127.0)).astype(np.float32)
     lut[255] = np.nan
     return lut
 

@@ -195,6 +195,7 @@ def gptq_bank(w_blk, w_sc, Hs, bits, gs, pool):
     s_shm, s_buf = new_seg(w_sc.shape, np.uint8)
     s_buf[:] = w_sc
     h_name, w_name, s_name = h_shm.name, w_shm.name, s_shm.name
+    w_shape, s_shape = w_blk.shape, w_sc.shape
     tasks = [(h_name, h_shape, w_name, w_shape, s_name, s_shape, bits, gs, pos, e)
              for pos, e in enumerate(experts)]
     if pool is not None:
@@ -348,7 +349,7 @@ def main():
     model.model.embed_tokens.to_empty(device=dev)
     arr, dt = read_src("tok_embeddings.weight")
     et = model.model.embed_tokens.weight
-    et.data = torch.from_numpy(np.ascontiguousarray(arr)).to(dev, dtype=et.dtype)
+    et.data = torch.from_numpy(np.array(arr, copy=True)).to(dev, dtype=et.dtype)
     model.model.rotary_emb = ErgoRotaryEmbedding(config=cfg).to(dev)
     _rope_fwd = ErgoRotaryEmbedding.forward
 
