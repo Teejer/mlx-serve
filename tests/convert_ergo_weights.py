@@ -97,9 +97,11 @@ to the stored dtype before the final quantization step.
 _JOB = {}
 
 
-def _init_worker(headers, alloc, imatrix_path, jobs):
+def _init_worker(headers, alloc, imatrix_path, jobs, gptq_stage=None):
     _JOB["headers"] = headers
     _JOB["alloc"] = alloc
+    _JOB["gptq_stage"] = gptq_stage
+    _JOB["stage_cache"] = {}
     _JOB["im"] = {}
     if imatrix_path:
         # numpy, not mx.load: the pool is forked, and a forked child that touches
@@ -144,6 +146,27 @@ def _quant_2d(name):
 def _quant_bank_expert(task):
     """One expert slab of a routed MXFP4 bank -> (expert_idx, bits, gs, triples)."""
     name, e0, n_e = task
+    stage = _JOB.get("gptq_stage")
+    if stage:
+        # tests/gptq_ergo_stage.py precomputed this bank: forward its raw triples.
+        from safetensors.numpy import load_file as _load_np
+        li = int(name.split(".")[1])
+        cached = _JOB["stage_cache"]
+        if li not in cached:
+            p = Path(stage) / f"layers.{li}.safetensors"
+            cached[li] = _load_np(str(p)) if p.exists() else None
+        data = cached[li]
+        if data is not None and name + ".weight" in data:
+            bits = _JOB["alloc"][name]["bits"]
+            gs = _JOB["alloc"][name]["group_size"]
+            w = data[name + ".weight"]
+            s = data[name + ".scales"]
+            b = data[name + ".biases"]
+            return [(e0 + i, bits, gs, True,
+                     (("U32", w[e0 + i].shape, w[e0 + i].tobytes()),
+                      ("U16", s[e0 + i].shape, s[e0 + i].tobytes()),
+                      ("U16", b[e0 + i].shape, b[e0 + i].tobytes())))
+                    for i in range(n_e)]
     path, dtype, shape, off, _ = _JOB["headers"][name]
     s_path, _, s_shape, s_off, _ = _JOB["headers"][name + "_scale"]
     E, out_dim, cols = shape
@@ -220,6 +243,8 @@ def main():
     ap.add_argument("--alloc", required=True)
     ap.add_argument("--imatrix", default=None)
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 8) - 2))
+    ap.add_argument("--gptq-stage", type=Path, default=None,
+                    help="dir of per-layer GPTQ bank triples (tests/gptq_ergo_stage.py)")
     ap.add_argument("--layers", type=int, nargs="+",
                     help="smoke: convert only these layer numbers (0 = the dense layer)")
     ap.add_argument("--verify", action="store_true")
@@ -299,7 +324,7 @@ def main():
 
     ctx = mp.get_context("fork")
     pool = ctx.Pool(a.jobs, initializer=_init_worker,
-                    initargs=(headers, alloc, a.imatrix, a.jobs))
+                    initargs=(headers, alloc, a.imatrix, a.jobs, a.gptq_stage))
 
     try:
         for shard in shards:
