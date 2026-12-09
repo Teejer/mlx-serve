@@ -8,14 +8,13 @@ about Ergo that was established from the checkpoint rather than assumed.
 | piece | state |
 |---|---|
 | `config.zig` — claim + parse + derived layout | written, compiled, conformance green |
-| `plugin.zig` — table, bill, dense load, forward | written; conformance green (prefill/decode/verify finite `[rows,vocab]`), **parity-verified** against the transformers 5.26 reference (`parity_test.zig`: argmax match, max&#124;diff&#124; ~0) |
-| pack converter / allocator / imatrix collector | written and validated; the 400 GB pack at `/Volumes/NVME/ergo/Ergo-1.1T-MLX-iQ400` is **PACK VERIFIED** (4424 checks, 0 failures) |
-| quantized load path (the real pack) | written and **verified end-to-end on a quantized fixture** (`6029c0a1`: the quantized path is taken, the forward runs on quantized weights, and a dequantize-isolation check proves the deviation is quantization noise, not wiring). The real 400 GB load is the remaining unexercised step. |
-| batched decode tick | not written; `batches_decode` undeclared (caps and the base agree) |
+| `plugin.zig` — table, bill, load, forward | written; conformance green (prefill/decode/verify finite `[rows,vocab]`), **parity-verified** against the transformers 5.26 reference (`parity_test.zig`: argmax match, max&#124;diff&#124; ~0) |
+| pack converter / allocator / imatrix collector | written and validated; packs are **PACK VERIFIED** by `tests/verify_ergo_pack.py` (geometry re-solved per tensor) |
+| quantized load path (the real pack) | written and **verified end-to-end** on a quantized fixture and on the real packs: `Ergo-1.1T-MLX-iQ458` (461 GB, uniform 3-bit routed experts + 8-bit head/embed) serves coherent text through this plugin |
+| MoE gather arms | decode/verify: fused `gatherQmvAct` at 2–8 rows, stock unsorted `gather_qmm` at 1 row (measured faster there); prefill: sorted gather (argsort → `sorted_indices` → unsort). A/B on iQ458: prefill 58.6 → 192.8 tok/s, decode 17.9 → 18.3 tok/s |
+| batched decode tick | not written; `batches_decode` undeclared (caps and the base agree) — the largest remaining throughput lever |
 
-The forward is dense-only: it reads a dense pack (the conformance fixture). The real
-400 GB pack is affine-quantized; loading it is the quantized load path below. The
-converter is crash-safe as of `93885589` (a shard's tensors flush before the resume
+The converter is crash-safe as of `93885589` (a shard's tensors flush before the resume
 state claims them).
 
 ## Geometry, from the real safetensors headers

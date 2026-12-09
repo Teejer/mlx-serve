@@ -20,21 +20,19 @@
 //! the 16 full ones, and `global_attention_scale` being None in the real config (so
 //! the reference's qk_scale path is dead code here — no q/k scaling).
 //!
-//! Known precision deviations from the reference, all first-cut bf16-vs-f32, none
-//! structural — the parity worklist against `tests/dump_ergo_fixtures.py`:
-//!   * the residual stream is f32 end-to-end in the reference (embeddings f32, the
-//!     gates mix in f32); this forward keeps it bf16;
-//!   * norms compute in f32 with f32 weights in the reference; `need()` casts the
-//!     weights to bf16 here;
-//!   * router logits and lm_head accumulate in f32 in the reference
-//!     (`ErgoLinearWithFP32Output`); this forward's matmuls are bf16.
-//! The real pack is affine-quantized with the routed banks streamed; that load path
-//! is the other next step.
+//! Precision, matched to the reference where it is cheap: the residual stream
+//! is f32 end-to-end, the gates mix in f32 (their coefficients are precomputed
+//! at load), and the router matmul is f32 (table cast once at load). Remaining
+//! deviation: norm weights load bf16 (`need` casts), where the reference keeps
+//! them f32 — the parity fixture still matches exactly, so this is a rounding
+//! footnote, not a structural one.
 //!
 //! Conformance green (test-llm, 0 failed): prefill, decode and verify serve finite
-//! `[rows, vocab]` logits on the dense fixture, in the registry walk and in the
-//! plugin-alone test. `batched_rows` and streamed experts are undeclared — the
-//! batched tick and the quantized load are not written; caps and the base agree.
+//! `[rows, vocab]` logits on the dense fixture, and the quantized fixture
+//! tracks the dense reference through the quantized load path. `batched_rows`
+//! is still undeclared (the batched tick is not written) — the largest
+//! remaining throughput lever, since decode is weight-bandwidth-bound and a
+//! batched tick amortizes each weight read across slots.
 
 const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
@@ -48,6 +46,7 @@ const sliding = @import("../../sdk/bases/blocks/sliding.zig");
 const linear = @import("../../sdk/bases/blocks/linear.zig");
 const routing = @import("../../sdk/blocks/moe/routing.zig");
 const gatherExpertMm = @import("../../sdk/blocks/moe/experts.zig").gatherExpertMm;
+const gather_qmv = @import("../../sdk/blocks/moe/gather_qmv.zig");
 const reluSquaredOp = @import("../../sdk/blocks/mlp/activations.zig").reluSquaredOp;
 const Resident = @import("../../sdk/weights/resident.zig").Resident;
 const WeightsStore = @import("../../sdk/weights/resident.zig").Weights;
@@ -100,9 +99,17 @@ pub const Layer = struct {
     k_norm: Array = .{},
     post_attn_norm: Array = .{},
     attn_gate: Array = .{},
+    /// `sigmoid(w)` and `sqrt(1+sigmoid(w))*exp(-0.5*softplus(w))` for the
+    /// attention gate, precomputed in f32 at load: they are constants, and
+    /// recomputing ~10 elementwise ops per gate per token (128 gates) is
+    /// pure launch overhead at decode width.
+    attn_gate_bg: Array = .{},
+    attn_gate_rg: Array = .{},
     pre_ffn_norm: Array = .{},
     post_ffn_norm: Array = .{},
     ffn_gate: Array = .{},
+    ffn_gate_bg: Array = .{},
+    ffn_gate_rg: Array = .{},
     is_dense: bool = false,
     /// true = full attention (NoPE, full KV); false = sliding (rope, windowed KV).
     is_global: bool = false,
@@ -263,16 +270,24 @@ fn readPack(dst: *ErgoWeights, store: WeightsStore, c: *const config.Config, s: 
         L.k_norm = try need(s, &store, try nm(&nb, "layers.{d}.attention.k_norm.weight", .{i}));
         L.post_attn_norm = try need(s, &store, try nm(&nb, "layers.{d}.post_attention_norm.weight", .{i}));
         L.attn_gate = try need(s, &store, try nm(&nb, "layers.{d}.post_attention_residual.scale", .{i}));
+        const ag = try gateCoeffs(s, L.attn_gate);
+        L.attn_gate_bg = ag.bg;
+        L.attn_gate_rg = ag.rg;
         L.pre_ffn_norm = try need(s, &store, try nm(&nb, "layers.{d}.ffn_norm.weight", .{i}));
         L.post_ffn_norm = try need(s, &store, try nm(&nb, "layers.{d}.post_ffn_norm.weight", .{i}));
         L.ffn_gate = try need(s, &store, try nm(&nb, "layers.{d}.post_ffn_residual.scale", .{i}));
+        const fg = try gateCoeffs(s, L.ffn_gate);
+        L.ffn_gate_bg = fg.bg;
+        L.ffn_gate_rg = fg.rg;
         if (L.is_dense) {
             // The dense block's MLP is affine-quantized in the real pack like every
             // other projection: up contracts hidden, down the dense intermediate.
             L.dense_up = try readProj(s, &store, try nm(&nb, "layers.{d}.feed_forward.up", .{i}), H);
             L.dense_down = try readProj(s, &store, try nm(&nb, "layers.{d}.feed_forward.down", .{i}), c.first_dense_intermediate_size);
         } else {
-            L.router = .{ .w = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.gate_kernel", .{i})) };
+            // f32 at load (the reference's router matmul is f32): casting the
+            // [hidden, experts] table per token would touch ~12 MB/layer/token.
+            L.router = .{ .w = try needAs(s, &store, try nm(&nb, "layers.{d}.feed_forward.gate_kernel", .{i}), .float32) };
             L.router_bias = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.router_bias", .{i}));
             L.up_bank = try readBank(s, &store, try nm(&nb, "layers.{d}.feed_forward.up_proj", .{i}), H);
             L.down_bank = try readBank(s, &store, try nm(&nb, "layers.{d}.feed_forward.down_proj", .{i}), MI);
@@ -322,6 +337,44 @@ fn needAs(s: ops.Stream, store: *const WeightsStore, name: []const u8, dt: mlx.m
     try mlx.check(mlx.mlx_astype(&h, a, dt, s));
     try mlx.check(mlx.mlx_array_eval(h));
     return .{ .ctx = h.ctx };
+}
+
+const GateCoeffs = struct { bg: Array, rg: Array };
+
+/// `(sigmoid(w), sqrt(1+sigmoid(w))*exp(-0.5*softplus(w)))` in f32, computed once
+/// at load with the forward's own formulas. Owns its two outputs.
+fn gateCoeffs(s: ops.Stream, w: Array) !GateCoeffs {
+    var wf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wf);
+    try mlx.check(mlx.mlx_astype(&wf, w, .float32, s));
+    var bg = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(bg);
+    try mlx.check(mlx.mlx_sigmoid(&bg, wf, s));
+    var e = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(e);
+    try mlx.check(mlx.mlx_exp(&e, wf, s));
+    const one = mlx.mlx_array_new_float(1.0);
+    defer _ = mlx.mlx_array_free(one);
+    var sp = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sp);
+    try mlx.check(mlx.mlx_add(&sp, one, e, s));
+    try mlx.check(mlx.mlx_log(&sp, sp, s));
+    var rg1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rg1);
+    try mlx.check(mlx.mlx_add(&rg1, one, bg, s));
+    try mlx.check(mlx.mlx_sqrt(&rg1, rg1, s));
+    const neg_half = mlx.mlx_array_new_float(-0.5);
+    defer _ = mlx.mlx_array_free(neg_half);
+    var rg2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rg2);
+    try mlx.check(mlx.mlx_multiply(&rg2, sp, neg_half, s));
+    try mlx.check(mlx.mlx_exp(&rg2, rg2, s));
+    var rg = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(rg);
+    try mlx.check(mlx.mlx_multiply(&rg, rg1, rg2, s));
+    try mlx.check(mlx.mlx_array_eval(bg));
+    try mlx.check(mlx.mlx_array_eval(rg));
+    return .{ .bg = .{ .ctx = bg.ctx }, .rg = .{ .ctx = rg.ctx } };
 }
 
 /// A quantized weight's three parts plus the bits/group solved from its packed
@@ -416,13 +469,13 @@ fn ergoForward(w: *const ErgoWeights, shared: *const block.Shared, g: *Graph, id
         const normed = try lg.astype(try lg.rmsNorm(h, L.input_norm, eps), .bfloat16);
         const attn = try attention(L, &c, normed, w.geo);
         const attn_normed = try lg.rmsNorm(try lg.astype(attn, .float32), L.post_attn_norm, eps);
-        h = try residualGate(&lg, L.attn_gate, attn_normed, residual);
+        h = try residualGate(&lg, L.attn_gate_bg, L.attn_gate_rg, attn_normed, residual);
 
         const residual2 = h;
         const normed2 = try lg.astype(try lg.rmsNorm(h, L.pre_ffn_norm, eps), .bfloat16);
         const ffn = if (L.is_dense) try denseFfn(L, &lg, normed2) else try moeFfn(L, &c, normed2, w.geo);
         const ffn_normed = try lg.rmsNorm(try lg.astype(ffn, .float32), L.post_ffn_norm, eps);
-        h = try residualGate(&lg, L.ffn_gate, ffn_normed, residual2);
+        h = try residualGate(&lg, L.ffn_gate_bg, L.ffn_gate_rg, ffn_normed, residual2);
 
         // Move h into the parent graph; the layer scope's deinit frees its own refs
         // (the decoder's pattern, decoder.zig:95 — no drop: `old` is the scope's, not
@@ -451,27 +504,13 @@ fn embedRows(g: *Graph, tbl: *const linear.Linear, ids: Array) !Array {
     return g.keep(try g.reshape(try g.astype(taken, .bfloat16), &.{ sh[0], sh[1], hidden }));
 }
 
-/// `sigmoid(w)*branch + sqrt(1+sigmoid(w))*exp(-0.5*softplus(w))*residual`.
-fn residualGate(g: *Graph, gate_w: Array, branch: Array, residual: Array) !Array {
-    const w = try g.astype(gate_w, .float32);
-    const bg = try g.sigmoid(w); // branch_gate
-    // softplus(w) = log(1 + exp(w)); residual_gate = sqrt(1+bg) * exp(-0.5*softplus(w))
-    const sp = try softplus(g, w);
-    const one = try g.scalarLike(bg, 1.0);
-    const rg1 = try g.sqrt(try g.add(one, bg));
-    const rg2 = try g.exp(try g.mulScalar(sp, -0.5));
-    const rg = try g.mul(rg1, rg2);
+/// `bg*branch + rg*residual` with the coefficients precomputed at load
+/// (`bg = sigmoid(w)`, `rg = sqrt(1+bg)*exp(-0.5*softplus(w))`, both f32).
+/// The reference's gates mix in f32 and the residual stream never leaves f32;
+/// rounding here is what the bf16 residual stream used to do every layer.
+fn residualGate(g: *Graph, bg: Array, rg: Array, branch: Array, residual: Array) !Array {
     const out = try g.add(try g.mul(bg, try g.astype(branch, .float32)), try g.mul(rg, try g.astype(residual, .float32)));
-    // The reference's gates mix in f32 and the residual stream never leaves f32;
-    // rounding here is what the bf16 residual stream used to do every layer.
     return g.keep(out);
-}
-
-fn softplus(g: *Graph, x: Array) !Array {
-    // log(1 + exp(x)), stable enough for a gate weight near 0
-    const e = try g.exp(x);
-    const one = try g.scalarLike(e, 1.0);
-    return g.log(try g.add(one, e));
 }
 
 /// mlx `traditional` rope: rotates ADJACENT PAIRS (x[2i], x[2i+1]), Ergo's
@@ -544,14 +583,16 @@ fn denseFfn(L: *const Layer, g: *Graph, x: Array) !Array {
     return L.dense_down.forward(g, act);
 }
 
-fn expertMmLocal(g: *Graph, x: Array, bank: *const Bank, rhs: Array) !Array {
+fn expertMmLocal(g: *Graph, x: Array, bank: *const Bank, rhs: Array, sorted: bool) !Array {
     // The dense gather is float32-only in this mlxc build; the quantized path
     // (sc.ctx != null, the real pack) runs bf16 activations through gather_qmm.
+    // `sorted` only reaches the quantized arm (the dense kernel is forced
+    // unsorted inside gatherExpertMm), where it selects the NAX sorted kernel.
     const dense = bank.s.ctx == null;
     const xf = if (dense) try g.astype(x, .float32) else x;
     var y = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y);
-    try gatherExpertMm(&y, xf, bank.w, bank.s, bank.b, Array{}, rhs, bank.bits, bank.group_size, .affine, false, g.s);
+    try gatherExpertMm(&y, xf, bank.w, bank.s, bank.b, Array{}, rhs, bank.bits, bank.group_size, .affine, sorted, g.s);
     const gathered = try g.adopt(.{ .ctx = y.ctx });
     return if (dense) try g.astype(gathered, .bfloat16) else gathered;
 }
@@ -581,21 +622,40 @@ fn moeFfn(L: *const Layer, c: *Ctx, x: Array, geo: Geo) !Array {
     // The reference computes the logits in f32 (`x.astype(f32) @ W.astype(f32).T`)
     // even though the branch runs in the checkpoint dtype.
     const x2 = try g.astype(try g.reshape(x, &.{ N, D }), .float32);
-    const logits = try g.matmul(x2, try g.astype(L.router.w, .float32)); // [N, experts]
+    const logits = try g.matmul(x2, L.router.w); // f32 table, cast once at load
     const r = try routing.hy3RoutingChain(logits, L.router_bias, K, true, geo.routed_scaling, g.s);
     const inds = try g.adopt(r.inds); // [N, K]
     const scores = try g.adopt(r.norm_scores); // [N, K]
     const inds3 = try g.reshape(inds, &.{ B, S, K });
     const scores3 = try g.reshape(scores, &.{ B, S, K });
 
-    // routed: up gather -> relu2 -> down gather, per the unfused fallback's shapes
-    const x5 = try g.reshape(x, &.{ B, S, 1, 1, D });
-    const up = try squeezeAll(g, try expertMmLocal(g, x5, &L.up_bank, inds3)); // [B,S,K,inter]
-    var ta = g.scope();
-    defer ta.deinit();
-    const act = try g.keep(try ta.adopt(try reluSquaredOp(up, ta.s)));
-    const act5 = try g.expandDims(act, -2); // [B,S,K,1,inter]
-    const down = try squeezeAll(g, try expertMmLocal(g, act5, &L.down_bank, inds3)); // [B,S,K,hidden]
+    // Routed experts, three arms (the SDK Moe block's dispatch, adapted to
+    // relu2 + the per-expert norm below): fused in-place gather_qmv at decode
+    // and verify widths (relu2 inside the kernel), the sorted gather_qmm at
+    // prefill widths (measured 2.9-4.6x the unsorted gather at S=512..2048:
+    // the sorted flag selects the NAX kernel and streams each expert's rows
+    // once), and the plain unsorted gather as the fallback the dense fixture
+    // and any declined kernel take.
+    const down = blk: {
+        const t = B * S;
+        if (L.up_bank.s.ctx != null and L.down_bank.s.ctx != null) {
+            // The fused kernel wins at verify widths but measured SLOWER than
+            // stock gather_qmm at t=1 on the real pack (16.0 vs 17.9 tok/s
+            // decode, A/B on iQ458), so decode keeps the unsorted gather.
+            if (t >= 2 and t <= 8) {
+                if (try fusedRouted(g, x, L, inds, B, S, K, D, hidden)) |y| break :blk y;
+            } else if (t > 8) {
+                if (try sortedRouted(g, x, L, inds, B, S, K, D, hidden)) |y| break :blk y;
+            }
+        }
+        const x5 = try g.reshape(x, &.{ B, S, 1, 1, D });
+        const up = try squeezeAll(g, try expertMmLocal(g, x5, &L.up_bank, inds3, false)); // [B,S,K,inter]
+        var ta = g.scope();
+        defer ta.deinit();
+        const act = try g.keep(try ta.adopt(try reluSquaredOp(up, ta.s)));
+        const act5 = try g.expandDims(act, -2); // [B,S,K,1,inter]
+        break :blk try squeezeAll(g, try expertMmLocal(g, act5, &L.down_bank, inds3, false)); // [B,S,K,hidden]
+    };
 
     // per-expert output RMS norm (no weight in the norm itself), then x weight[expert]
     const ms = try g.mean(try g.square(down), -1, true); // [B,S,K,1]
@@ -614,6 +674,51 @@ fn moeFfn(L: *const Layer, c: *Ctx, x: Array, geo: Geo) !Array {
     const snormed = try g.rmsNorm(sdown, L.shared_norm, geo.eps);
 
     return g.keep(try g.add(routed, snormed));
+}
+
+fn intScalar(g: *Graph, v: c_int) !Array {
+    return g.adopt(mlx.mlx_array_new_int(v));
+}
+
+/// Decode/verify widths (t <= 8 rows): `down(relu2(up(x)))` over every
+/// (token, expert) pair through the in-place gather_qmv kernels — relu2 fused
+/// into the up gather — or null when a bank is outside the kernel's geometry,
+/// leaving the caller its unsorted fallback. Result `[B, S, K, hidden]`.
+fn fusedRouted(g: *Graph, x: Array, L: *const Layer, inds: Array, B: c_int, S: c_int, K: c_int, D: c_int, hidden: c_int) !?Array {
+    const t = B * S;
+    const pairs = t * K;
+    const inds_flat = try g.reshape(inds, &.{pairs});
+    const inds_u32 = try g.astype(inds_flat, .uint32);
+    const x_flat = try g.reshape(x, &.{ t, D });
+    const x_in = if (t == 1)
+        try g.reshape(x_flat, &.{D})
+    else
+        try g.reshape(try g.broadcast(try g.reshape(x_flat, &.{ t, 1, D }), &.{ t, K, D }), &.{ pairs, D });
+    const act = (try gather_qmv.gatherQmvAct(g.s, x_in, L.up_bank.w, L.up_bank.s, L.up_bank.b, inds_u32, L.up_bank.bits, L.up_bank.group_size, .affine, t > 1, true)) orelse return null;
+    const y = (try gather_qmv.gatherQmv(g.s, act, L.down_bank.w, L.down_bank.s, L.down_bank.b, inds_u32, L.down_bank.bits, L.down_bank.group_size, .affine, true)) orelse return null;
+    return try g.reshape(try g.adopt(y), &.{ B, S, K, hidden });
+}
+
+/// Prefill widths: one stable argsort of the routed pairs so each expert's
+/// rows are contiguous, both gathers with `sorted_indices` (the NAX kernel),
+/// then unsorted back into router order. Result `[B, S, K, hidden]`.
+fn sortedRouted(g: *Graph, x: Array, L: *const Layer, inds: Array, B: c_int, S: c_int, K: c_int, D: c_int, hidden: c_int) !?Array {
+    var sc = g.scope();
+    defer sc.deinit();
+    const sg = &sc;
+    const t = B * S;
+    const pairs = t * K;
+    const flat = try sg.reshape(inds, &.{pairs});
+    const order = try sg.argsort(flat, 0);
+    const inv = try sg.argsort(order, 0);
+    const sorted_inds = try sg.take(flat, order, 0);
+    const lhs = try sg.call(mlx.mlx_floor_divide, .{ order, try intScalar(sg, K) });
+    const x_flat = try sg.reshape(x, &.{ t, D });
+    const x_rep = try sg.reshape(try sg.take(x_flat, lhs, 0), &.{ pairs, 1, D });
+    const up = try expertMmLocal(sg, x_rep, &L.up_bank, sorted_inds, true); // [pairs,1,inter]
+    const act = try sg.keep(try sg.adopt(try reluSquaredOp(up, sg.s)));
+    const y = try expertMmLocal(sg, act, &L.down_bank, sorted_inds, true); // [pairs,1,hidden]
+    return try g.keep(try sg.reshape(try sg.take(y, inv, 0), &.{ B, S, K, hidden }));
 }
 
 // ── forward entry ──
