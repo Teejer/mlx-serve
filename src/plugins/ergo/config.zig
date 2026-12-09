@@ -168,12 +168,15 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
 
     var p: abi.Parsed = .{
         .caps = .{
-            // The batched tick is not written: the base declares `batches_decode =
-            // false`, and the caps must agree — conformance runs `batched_rows`
-            // whenever the caps declare it and expects the forward to serve it.
-            // Flip both together when the batched tick lands.
-            .batches_decode = false,
+            // The batched tick is written (per-slot rope + appendRows KV reads in
+            // attentionBatched); the base decl must agree — conformance runs
+            // `batched_rows` whenever the caps declare it.
+            .batches_decode = true,
             .moe = true,
+            // The DSpark sidecar (`Ergo-dspark`, taps at target layers
+            // 1/16/31/46/61) drafts against this target; the forward already
+            // fills `capture_layers` every layer via run.capture.
+            .dflash_capture = true,
             // 1M positions of context: the engine's generic cap is shorter.
             .long_ctx = true,
         },

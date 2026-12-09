@@ -85,6 +85,9 @@ const uncovered = [_][]const u8{
     "qwen3_5_text",     "qwen3_5_moe_text",
     "glm5_next_text",   "nemo_speechlm",
     "nemotron_transcribe",
+    // Ergo: no mlx-lm released pack; the served packs are this repo's own
+    // MLX conversions of the Amazon MXFP4 checkpoint, parsed by the plugin.
+    "ergo",
     // Qwen4: pinned by the plugin's own configs (`tiny_dense`).
     "qwen4",            "qwen4_text",
     "qwen4_moe",        "qwen4_moe_text",

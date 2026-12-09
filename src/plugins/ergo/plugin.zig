@@ -47,11 +47,16 @@ const linear = @import("../../sdk/bases/blocks/linear.zig");
 const routing = @import("../../sdk/blocks/moe/routing.zig");
 const gatherExpertMm = @import("../../sdk/blocks/moe/experts.zig").gatherExpertMm;
 const gather_qmv = @import("../../sdk/blocks/moe/gather_qmv.zig");
+const slot_reads = @import("../../sdk/bases/blocks/slot_reads.zig");
+const batched_attn = @import("../../sdk/blocks/attention/batched.zig");
+const DenseKVView = @import("../../sdk/blocks/attention/kv_view.zig").DenseKVView;
 const reluSquaredOp = @import("../../sdk/blocks/mlp/activations.zig").reluSquaredOp;
 const Resident = @import("../../sdk/weights/resident.zig").Resident;
 const WeightsStore = @import("../../sdk/weights/resident.zig").Weights;
 const loadWeights = @import("../../sdk/weights/load.zig").loadWeights;
 const quant = @import("../../sdk/quant/params.zig");
+const trunk_weight_mod = @import("../../sdk/bases/blocks/trunk_weight.zig");
+const quant_abi = @import("../../abi/quant.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -63,10 +68,11 @@ const Verdict = abi.Verdict;
 const gpa = std.heap.c_allocator;
 
 /// The base `run_mod.tableForward` is generic over: a `forward` and a `batches_decode`.
-/// Ergo serves the solo modes; batched rows are not declared (the batched tick is not
-/// written), so `declaresMode` refuses `batched_rows` and conformance skips it.
+/// Ergo declares the batched tick: projections and the MoE gather already run
+/// batched over `[slots, rows]`, and attention takes its batched arm
+/// (per-slot rope offsets and KV appends) whenever `slots > 1`.
 pub const Ergo = struct {
-    pub const batches_decode = false;
+    pub const batches_decode = true;
     pub const Weights = ErgoWeights;
 
     pub fn forward(w: *const ErgoWeights, shared: *const block.Shared, g: *Graph, ids: Array, run: run_mod.Run) !run_mod.Out {
@@ -85,7 +91,19 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .cache = &.{ .layout = &layout },
     .weights = &.{},
+    .spec = &.{ .trunk_weight = &specTrunkWeight },
 };
+
+/// The trunk tensors a bound drafter reads: the (dequantized dense) embedding
+/// table and the quantized head, each in its loaded geometry.
+fn specTrunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    trunk_weight_mod.trunkWeight(switch (which) {
+        .embed => &m.base.weights.embed,
+        .head => &m.base.weights.head,
+    }, out);
+    return .ok;
+}
 
 // ── weights ──
 
@@ -127,15 +145,16 @@ pub const Layer = struct {
     shared_norm: Array = .{},
 };
 
-/// A routed expert bank. Dense for the first cut: `[E, in, out]` (gather_mm's
-/// pre-transposed layout). Quantized `[E, out, in]` + scales/biases come with the
-/// streamed real-pack load.
+/// A routed expert bank. Dense (the fixture): `[E, in, out]` (gather_mm's
+/// pre-transposed layout). Quantized (the real pack): `[E, out, in_packed]` +
+/// bf16 scales/biases, solved from the packed geometry at load.
 pub const Bank = struct {
     w: Array = .{},
     s: Array = .{},
     b: Array = .{},
     bits: u32 = 0,
     group_size: u32 = 0,
+    mode: quant.QuantMode = .affine,
 };
 
 /// The geometry the forward reads per layer, copied out of the config at load so the
@@ -257,24 +276,26 @@ fn readPack(dst: *ErgoWeights, store: WeightsStore, c: *const config.Config, s: 
     // the head is a quantized Linear (qmm handles its [vocab, hidden] orientation).
     w.embed = .{ .w = try readEmbedDense(s, &store, "tok_embeddings", H) };
     w.head = try readProj(s, &store, "output", H);
-    w.final_norm = try need(s, &store, "norm.weight");
+    w.final_norm = try needAs(s, &store, "norm.weight", .float32);
 
     var nb: [160]u8 = undefined;
     for (layers, 0..) |*L, i| {
         L.is_dense = c.layer_is_dense[i];
         L.is_global = c.layer_is_global[i];
-        L.input_norm = try need(s, &store, try nm(&nb, "layers.{d}.attention_norm.weight", .{i}));
+        // Norm weights load f32, as the reference keeps them; the hidden-size
+        // norms read the f32 residual stream, and q/k norms cast back below.
+        L.input_norm = try needAs(s, &store, try nm(&nb, "layers.{d}.attention_norm.weight", .{i}), .float32);
         L.wqkv = try readProj(s, &store, try nm(&nb, "layers.{d}.attention.wqkv", .{i}), H);
         L.wo = try readProj(s, &store, try nm(&nb, "layers.{d}.attention.wo", .{i}), H);
-        L.q_norm = try need(s, &store, try nm(&nb, "layers.{d}.attention.q_norm.weight", .{i}));
-        L.k_norm = try need(s, &store, try nm(&nb, "layers.{d}.attention.k_norm.weight", .{i}));
-        L.post_attn_norm = try need(s, &store, try nm(&nb, "layers.{d}.post_attention_norm.weight", .{i}));
+        L.q_norm = try needAs(s, &store, try nm(&nb, "layers.{d}.attention.q_norm.weight", .{i}), .float32);
+        L.k_norm = try needAs(s, &store, try nm(&nb, "layers.{d}.attention.k_norm.weight", .{i}), .float32);
+        L.post_attn_norm = try needAs(s, &store, try nm(&nb, "layers.{d}.post_attention_norm.weight", .{i}), .float32);
         L.attn_gate = try need(s, &store, try nm(&nb, "layers.{d}.post_attention_residual.scale", .{i}));
         const ag = try gateCoeffs(s, L.attn_gate);
         L.attn_gate_bg = ag.bg;
         L.attn_gate_rg = ag.rg;
-        L.pre_ffn_norm = try need(s, &store, try nm(&nb, "layers.{d}.ffn_norm.weight", .{i}));
-        L.post_ffn_norm = try need(s, &store, try nm(&nb, "layers.{d}.post_ffn_norm.weight", .{i}));
+        L.pre_ffn_norm = try needAs(s, &store, try nm(&nb, "layers.{d}.ffn_norm.weight", .{i}), .float32);
+        L.post_ffn_norm = try needAs(s, &store, try nm(&nb, "layers.{d}.post_ffn_norm.weight", .{i}), .float32);
         L.ffn_gate = try need(s, &store, try nm(&nb, "layers.{d}.post_ffn_residual.scale", .{i}));
         const fg = try gateCoeffs(s, L.ffn_gate);
         L.ffn_gate_bg = fg.bg;
@@ -294,7 +315,7 @@ fn readPack(dst: *ErgoWeights, store: WeightsStore, c: *const config.Config, s: 
             L.expert_norm = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{i}));
             L.shared_up = try readProj(s, &store, try nm(&nb, "layers.{d}.feed_forward.shared_up_proj", .{i}), H);
             L.shared_down = try readProj(s, &store, try nm(&nb, "layers.{d}.feed_forward.shared_down_proj", .{i}), SI);
-            L.shared_norm = try need(s, &store, try nm(&nb, "layers.{d}.feed_forward.shared_expert_output_norm.scale", .{i}));
+            L.shared_norm = try needAs(s, &store, try nm(&nb, "layers.{d}.feed_forward.shared_expert_output_norm.scale", .{i}), .float32);
         }
     }
     w.layers = layers;
@@ -417,7 +438,7 @@ fn readProj(s: ops.Stream, store: *const WeightsStore, base: []const u8, in_dim:
 /// bf16 sides and `gatherExpertMm` runs it through `gather_qmm` on bf16 activations.
 fn readBank(s: ops.Stream, store: *const WeightsStore, base: []const u8, in_dim: u32) !Bank {
     if (try readQuantTriple(s, store, base, in_dim)) |q| {
-        return .{ .w = q.w, .s = q.sc, .b = q.bi, .bits = q.qp.bits, .group_size = q.qp.group_size };
+        return .{ .w = q.w, .s = q.sc, .b = q.bi, .bits = q.qp.bits, .group_size = q.qp.group_size, .mode = q.qp.mode };
     }
     var b: [224]u8 = undefined;
     const wname = std.fmt.bufPrint(&b, "{s}.weight", .{base}) catch return error.NameTooLong;
@@ -528,6 +549,7 @@ fn ropeInterleaved(g: *Graph, x: Array, dims: c_int, base: f32, offset: c_int) !
 const perm0213 = [_]c_int{ 0, 2, 1, 3 };
 
 fn attention(L: *const Layer, c: *Ctx, x: Array, geo: Geo) !Array {
+    if (c.slots > 1) return attentionBatched(L, c, x, geo);
     const g = c.g;
     const s = c.rows;
     const offset: c_int = @intCast(c.offset());
@@ -539,9 +561,10 @@ fn attention(L: *const Layer, c: *Ctx, x: Array, geo: Geo) !Array {
     const k0 = try g.sliceAxis(q_r, 2, geo.heads, geo.heads + geo.kv_heads);
     const v0 = try g.sliceAxis(q_r, 2, geo.heads + geo.kv_heads, total_heads);
 
-    // per-head q/k norm over head_dim, BEFORE rope (ErgoRMSNorm, f32 weight)
-    const qn = try g.rmsNorm(q0, L.q_norm, geo.eps);
-    const kn = try g.rmsNorm(k0, L.k_norm, geo.eps);
+    // per-head q/k norm over head_dim, BEFORE rope (ErgoRMSNorm: f32 weight,
+    // f32 compute, input dtype out — the cast back keeps sdpa in bf16)
+    const qn = try g.astype(try g.rmsNorm(q0, L.q_norm, geo.eps), .bfloat16);
+    const kn = try g.astype(try g.rmsNorm(k0, L.k_norm, geo.eps), .bfloat16);
 
     var q_t = try g.transpose(qn, &perm0213); // [1, heads, S, head_dim]
     var k_t = try g.transpose(kn, &perm0213);
@@ -575,6 +598,88 @@ fn attention(L: *const Layer, c: *Ctx, x: Array, geo: Geo) !Array {
     return L.wo.forward(g, flat);
 }
 
+/// Interleaved rope where every (slot, row) sits at its own position: angles
+/// `pos[slot] + row` from one matmul, pairs rotated as `(even, odd)` lanes.
+/// Row count comes from the tensor, not `c.rows`: batched callers may pack
+/// several rows per slot under a `rows = 1` step.
+fn ropeBatched(g: *Graph, x: Array, c: *Ctx, geo: Geo) !Array {
+    const n = c.slots;
+    const hd2: c_int = @divExact(geo.head_dim, 2);
+    if (hd2 > 256) return error.HeadDimTooWide;
+    const sh = ops.shape(x); // [n, heads, s, hd]
+    const s = sh[2];
+    var pos_buf: [slot_reads.MAX_SLOTS * 64]i32 = undefined;
+    if (@as(c_int, @intCast(c.positions.len)) * s > pos_buf.len) return error.TooManyRows;
+    for (c.positions, 0..) |p, i| {
+        for (0..@as(usize, @intCast(s))) |j| pos_buf[i * @as(usize, @intCast(s)) + j] = @intCast(p + @as(u32, @intCast(j)));
+    }
+    const offs = try g.fromSlice(i32, pos_buf[0..@as(usize, @intCast(n * s))], &.{ n * s });
+    var freq_buf: [256]f32 = undefined;
+    for (0..@intCast(hd2)) |i| {
+        freq_buf[i] = std.math.pow(f32, 1.0 / geo.rope_base, 2.0 * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(geo.head_dim)));
+    }
+    const freq_row = try g.fromSlice(f32, freq_buf[0..@intCast(hd2)], &.{ 1, hd2 });
+    const ang = try g.matmul(try g.reshape(try g.astype(offs, .float32), &.{ n * s, 1 }), freq_row); // [n*s, hd2]
+    const cos = try g.reshape(try g.cos(ang), &.{ n, 1, s, hd2 });
+    const sin = try g.reshape(try g.sin(ang), &.{ n, 1, s, hd2 });
+    const xr = try g.reshape(x, &.{ sh[0], sh[1], sh[2], hd2, 2 });
+    const even = try g.reshape(try g.take(xr, try g.fromSlice(i32, &.{0}, &.{1}), -1), &.{ sh[0], sh[1], sh[2], hd2 });
+    const odd = try g.reshape(try g.take(xr, try g.fromSlice(i32, &.{1}, &.{1}), -1), &.{ sh[0], sh[1], sh[2], hd2 });
+    const re = try g.sub(try g.mul(even, cos), try g.mul(odd, sin));
+    const ro = try g.add(try g.mul(even, sin), try g.mul(odd, cos));
+    const joined = try g.concat(&.{ try g.expandDims(re, -1), try g.expandDims(ro, -1) }, -1);
+    return g.reshape(joined, &.{ sh[0], sh[1], sh[2], geo.head_dim });
+}
+
+/// Batched-slots attention: projections at width `slots`, rope at each slot's
+/// own position, keys appended per slot, then a per-slot or stacked read over
+/// every slot's cache (the spark2_5 pattern).
+fn attentionBatched(L: *const Layer, c: *Ctx, x: Array, geo: Geo) !Array {
+    const g = c.g;
+    const n = c.slots;
+    const s = ops.shape(x)[1];
+    if (n > slot_reads.MAX_SLOTS) return error.TooManySlots;
+    const total_heads = geo.heads + 2 * geo.kv_heads;
+
+    const qkv = try L.wqkv.forward(g, x);
+    const q_r = try g.reshape(qkv, &.{ n, s, total_heads, geo.head_dim });
+    const q0 = try g.sliceAxis(q_r, 2, 0, geo.heads);
+    const k0 = try g.sliceAxis(q_r, 2, geo.heads, geo.heads + geo.kv_heads);
+    const v0 = try g.sliceAxis(q_r, 2, geo.heads + geo.kv_heads, total_heads);
+
+    const qn = try g.astype(try g.rmsNorm(q0, L.q_norm, geo.eps), .bfloat16);
+    const kn = try g.astype(try g.rmsNorm(k0, L.k_norm, geo.eps), .bfloat16);
+
+    var q_t = try g.transpose(qn, &perm0213);
+    var k_t = try g.transpose(kn, &perm0213);
+    const v_t = try g.transpose(v0, &perm0213);
+
+    if (!L.is_global) {
+        q_t = try ropeBatched(g, q_t, c, geo);
+        k_t = try ropeBatched(g, k_t, c, geo);
+    }
+
+    try kv.appendRows(c, k_t, v_t, if (L.is_global) 0 else geo.window);
+
+    var views: [slot_reads.MAX_SLOTS]abi.KvView = undefined;
+    var dense: [slot_reads.MAX_SLOTS]DenseKVView = undefined;
+    var packed_reads: [slot_reads.MAX_SLOTS]bool = undefined;
+    var got: usize = 0;
+    defer for (views[0..got]) |*v| kv.release(c, v);
+    for (c.caches, 0..) |h, i| {
+        views[i] = try kv.view(c, h, c.layer);
+        got = i + 1;
+        dense[i] = kv.dense(views[i]);
+        packed_reads[i] = views[i].packed_reads;
+    }
+    const attn = if (batched_attn.batchedAttnPerSlot(dense[0..got]))
+        try slot_reads.perSlot(g, q_t, dense[0..got], packed_reads[0..got], s, geo.scale)
+    else
+        try slot_reads.stacked(g, q_t, dense[0..got], s, geo.scale);
+    const flat = try g.mergeHeads(attn);
+    return L.wo.forward(g, flat);
+}
+
 fn denseFfn(L: *const Layer, g: *Graph, x: Array) !Array {
     const up = try L.dense_up.forward(g, x);
     var t = g.scope();
@@ -592,7 +697,7 @@ fn expertMmLocal(g: *Graph, x: Array, bank: *const Bank, rhs: Array, sorted: boo
     const xf = if (dense) try g.astype(x, .float32) else x;
     var y = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y);
-    try gatherExpertMm(&y, xf, bank.w, bank.s, bank.b, Array{}, rhs, bank.bits, bank.group_size, .affine, sorted, g.s);
+    try gatherExpertMm(&y, xf, bank.w, bank.s, bank.b, Array{}, rhs, bank.bits, bank.group_size, bank.mode, sorted, g.s);
     const gathered = try g.adopt(.{ .ctx = y.ctx });
     return if (dense) try g.astype(gathered, .bfloat16) else gathered;
 }
@@ -671,7 +776,7 @@ fn moeFfn(L: *const Layer, c: *Ctx, x: Array, geo: Geo) !Array {
     defer ts.deinit();
     const sact = try g.keep(try ts.adopt(try reluSquaredOp(sup, ts.s)));
     const sdown = try L.shared_down.forward(g, sact);
-    const snormed = try g.rmsNorm(sdown, L.shared_norm, geo.eps);
+    const snormed = try g.astype(try g.rmsNorm(sdown, L.shared_norm, geo.eps), .bfloat16);
 
     return g.keep(try g.add(routed, snormed));
 }
@@ -694,8 +799,8 @@ fn fusedRouted(g: *Graph, x: Array, L: *const Layer, inds: Array, B: c_int, S: c
         try g.reshape(x_flat, &.{D})
     else
         try g.reshape(try g.broadcast(try g.reshape(x_flat, &.{ t, 1, D }), &.{ t, K, D }), &.{ pairs, D });
-    const act = (try gather_qmv.gatherQmvAct(g.s, x_in, L.up_bank.w, L.up_bank.s, L.up_bank.b, inds_u32, L.up_bank.bits, L.up_bank.group_size, .affine, t > 1, true)) orelse return null;
-    const y = (try gather_qmv.gatherQmv(g.s, act, L.down_bank.w, L.down_bank.s, L.down_bank.b, inds_u32, L.down_bank.bits, L.down_bank.group_size, .affine, true)) orelse return null;
+    const act = (try gather_qmv.gatherQmvAct(g.s, x_in, L.up_bank.w, L.up_bank.s, L.up_bank.b, inds_u32, L.up_bank.bits, L.up_bank.group_size, L.up_bank.mode, t > 1, true)) orelse return null;
+    const y = (try gather_qmv.gatherQmv(g.s, act, L.down_bank.w, L.down_bank.s, L.down_bank.b, inds_u32, L.down_bank.bits, L.down_bank.group_size, L.down_bank.mode, true)) orelse return null;
     return try g.reshape(try g.adopt(y), &.{ B, S, K, hidden });
 }
 
