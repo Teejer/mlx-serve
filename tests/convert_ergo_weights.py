@@ -101,7 +101,6 @@ def _init_worker(headers, alloc, imatrix_path, jobs, gptq_stage=None):
     _JOB["headers"] = headers
     _JOB["alloc"] = alloc
     _JOB["gptq_stage"] = gptq_stage
-    _JOB["stage_cache"] = {}
     _JOB["im"] = {}
     if imatrix_path:
         # numpy, not mx.load: the pool is forked, and a forked child that touches
@@ -149,26 +148,27 @@ def _quant_bank_expert(task):
     stage = _JOB.get("gptq_stage")
     if stage:
         # tests/gptq_ergo_stage.py precomputed this bank: forward its raw triples.
-        from safetensors.numpy import load_file as _load_np
+        # Slice only this task's experts out of the stage file, uncached: caching
+        # whole 7 GB layer files per worker OOM-killed the pool (each worker
+        # touched every layer over the run and never evicted).
+        from safetensors import safe_open
         li = int(name.split(".")[1])
-        cached = _JOB["stage_cache"]
-        if li not in cached:
-            p = Path(stage) / f"layers.{li}.safetensors"
-            cached[li] = _load_np(str(p)) if p.exists() else None
-        data = cached[li]
-        if data is not None and name + ".weight" in data:
+        p = Path(stage) / f"layers.{li}.safetensors"
+        if p.exists():
             bits = _JOB["alloc"][name]["bits"]
             gs = _JOB["alloc"][name]["group_size"]
-            w = data[name + ".weight"]
-            s = data[name + ".scales"]
-            b = data[name + ".biases"]
-            # staged scales/biases are raw bf16 bits in U16 tensors; the pack
-            # stores them as BF16, which is what the plugin reads
-            return [(e0 + i, bits, gs, True,
-                     (("U32", w[e0 + i].shape, w[e0 + i].tobytes()),
-                      ("BF16", s[e0 + i].shape, s[e0 + i].tobytes()),
-                      ("BF16", b[e0 + i].shape, b[e0 + i].tobytes())))
-                    for i in range(n_e)]
+            with safe_open(str(p), framework="numpy") as f:
+                if name + ".weight" in f.keys():
+                    w = f.get_slice(name + ".weight")[e0:e0 + n_e]
+                    s = f.get_slice(name + ".scales")[e0:e0 + n_e]
+                    b = f.get_slice(name + ".biases")[e0:e0 + n_e]
+                    # staged scales/biases are raw bf16 bits in U16 tensors; the pack
+                    # stores them as BF16, which is what the plugin reads
+                    return [(e0 + i, bits, gs, True,
+                             (("U32", w[i].shape, w[i].tobytes()),
+                              ("BF16", s[i].shape, s[i].tobytes()),
+                              ("BF16", b[i].shape, b[i].tobytes())))
+                            for i in range(n_e)]
     path, dtype, shape, off, _ = _JOB["headers"][name]
     s_path, _, s_shape, s_off, _ = _JOB["headers"][name + "_scale"]
     E, out_dim, cols = shape
