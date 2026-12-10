@@ -334,4 +334,14 @@ Measured, not estimated: a 464.9 GB pack (434 GiB resident) loads its 128 shards
 the process is SIGKILLed at the wired limit before it serves (twice, with the machine
 otherwise idle). 403 GB serves fine. The practical ceiling is ~440 GB of pack: the
 runtime adds ~15 GB (8 GB MLX buffer pool, KV slots, the dense embedding) on top of the
-weights, so budget pack_size + 15 GB <= 480 GB.
+weights, so budget pack_size + 15 GB <= 480 GB. (The user's root cron now raises
+`iogpu.wired_limit_mb` to 503808 at boot — 492 GB — which is what lets the 461 GB
+iQ458 pack serve: 461 + ~15 GB runtime < 484 GB ceiling.)
+
+The served iQ458 pack's config sets `num_experts_per_tok: 6` (the checkpoint's 8
+renormalized down): identical 4-layer probe agreement (21/24 first-token top-8),
+equal-or-better full-depth completions, +19% prefill / +9% decode. Measured and
+rejected for this pack: 4-bit lm_head (17/24 probe), row-exact lane projections at
+decode (17.9 vs 18.3 tok/s stock), FP16 prefill lever (183.8 vs 191.7 tok/s),
+8-bit KV at 32k context (15.6 vs 18.3 tok/s; still useful as a memory measure past
+~256k), DQ-GEMM expert arm (164 ms vs 65 ms sorted gather at S=2048, microbench).
