@@ -46,16 +46,24 @@ class HessianStats:
         self._dev = {}       # source name -> {expert: torch f32 [in, in] on device}
 
     def observe(self, name, x, per_expert, n_experts):
+        # Bucket rows by expert with ONE host sync per call (the counts): the
+        # per-expert unique().tolist() loop synced the MPS queue per expert
+        # per window and wedged the calibration for hours on layer 1.
         import torch
         xf = x.detach().float().reshape(-1, x.shape[-1])
         if xf.shape[0] == 0:
             return
         pe = per_expert.reshape(-1)
         d = self._dev.setdefault(name, {})
-        for e in torch.unique(pe).tolist():
-            rows = xf[pe == e]
-            h = rows.T @ rows
-            d[e] = d[e] + h if e in d else h
+        counts = torch.bincount(pe, minlength=n_experts).tolist()
+        xs = xf[torch.argsort(pe, stable=True)]
+        at = 0
+        for e, cnt in enumerate(counts):
+            if cnt:
+                seg = xs[at:at + cnt]
+                h = seg.T @ seg
+                d[e] = d[e] + h if e in d else h
+            at += cnt
 
     def flush(self):
         for name, experts in self._dev.items():
@@ -77,9 +85,20 @@ class HessianStats:
 
 
 def _inv_chol(H, damp=GPTQ_DAMP):
+    # f32-accumulated Hessians can be indefinite by rounding; escalate the
+    # jitter until the Cholesky succeeds instead of losing the whole run.
     d = np.diag(H).mean()
-    H = H + damp * d * np.eye(H.shape[0], dtype=H.dtype)
-    L = np.linalg.cholesky(H)
+    d = d if d > 0 else 1.0
+    eye = np.eye(H.shape[0], dtype=H.dtype)
+    last = None
+    for scale in (1.0, 10.0, 100.0, 1000.0, 10000.0):
+        try:
+            L = np.linalg.cholesky(H + (damp * d * scale) * eye)
+            break
+        except np.linalg.LinAlgError as e:
+            last = e
+    else:
+        raise last
     Li = np.linalg.inv(L)
     Hinv = Li.T @ Li
     return np.linalg.cholesky(Hinv).T
@@ -173,7 +192,10 @@ def _gptq_worker(task):
     W8, sh2 = _attach(w_name, w_shape, "uint8")
     S8, sh3 = _attach(s_name, s_shape, "uint8")
     W = dequant_mxfp4_np(W8[e][None], S8[e][None])[0]
-    Q = gptq_quant(W, H3[pos], bits, gs)
+    try:
+        Q = gptq_quant(W, H3[pos], bits, gs)
+    except np.linalg.LinAlgError:
+        Q = W  # pathological Hessian: round-to-nearest beats losing the bank
     pw, ps, pb = _numpy_affine(Q, bits, gs)
     sh1.close(); sh2.close(); sh3.close()
     return e, (pw, ps, pb)
