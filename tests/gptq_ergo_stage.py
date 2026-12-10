@@ -95,6 +95,12 @@ def gptq_quant(W, H, bits, gs, blocksize=GPTQ_BLOCK):
     mx_ = Wg.max(-1)
     mn = Wg.min(-1)
     scale = np.where((mx_ - mn) == 0, 1e-8, (mx_ - mn) / (2**bits - 1)).astype(np.float32)
+    # Round (scale, bias) to the stored bf16 dtype BEFORE quantizing: the pack
+    # stores bf16 sides, and quantizing against unrounded f32 sides then
+    # rounding them for storage hands back a systematic ~0.5% error (the house
+    # rule the converter's weighted quantizer already follows).
+    scale = (_bf16_bits(scale).astype(np.uint32) << 16).view(np.float32)
+    mn = (_bf16_bits(mn).astype(np.uint32) << 16).view(np.float32)
     scale = np.repeat(scale, gs, axis=1)
     mn = np.repeat(mn, gs, axis=1)
     qmax = 2**bits - 1
@@ -140,6 +146,8 @@ def _numpy_affine(W, bits, gs):
     mx_ = Wg.max(-1)
     mn = Wg.min(-1)
     scale = np.where((mx_ - mn) == 0, 1e-8, (mx_ - mn) / (2**bits - 1)).astype(np.float32)
+    scale = (_bf16_bits(scale).astype(np.uint32) << 16).view(np.float32)
+    mn = (_bf16_bits(mn).astype(np.uint32) << 16).view(np.float32)
     q = np.clip(np.rint((Wg - mn[..., None]) / scale[..., None]), 0, 2**bits - 1).astype(np.uint32)
     qf = (q * scale[..., None] + mn[..., None]).reshape(out, inn)
     # pack along the input dim exactly like mlx: a little-endian bitstream, so
