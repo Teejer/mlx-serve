@@ -73,6 +73,10 @@ const gpa = std.heap.c_allocator;
 /// (per-slot rope offsets and KV appends) whenever `slots > 1`.
 pub const Ergo = struct {
     pub const batches_decode = true;
+    /// Prefill's last-row head reads only the last rows (the run's tail path
+    /// keeps the all-rows bits at >=32 rows): the 262144-wide head over a
+    /// 4096-row chunk is ~4% of prefill FLOPs for logits nobody reads.
+    pub const prompt_last_row = true;
     pub const Weights = ErgoWeights;
 
     pub fn forward(w: *const ErgoWeights, shared: *const block.Shared, g: *Graph, ids: Array, run: run_mod.Run) !run_mod.Out {

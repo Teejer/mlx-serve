@@ -177,6 +177,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             // 1/16/31/46/61) drafts against this target; the forward already
             // fills `capture_layers` every layer via run.capture.
             .dflash_capture = true,
+            .prompt_last_row = true,
             // 1M positions of context: the engine's generic cap is shorter.
             .long_ctx = true,
         },
