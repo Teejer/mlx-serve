@@ -383,6 +383,11 @@ def main():
 
     want = sorted(set(a.layers)) if a.layers else list(range(cfg.num_hidden_layers))
     for i in want:
+        # A staged layer still has to run: the hidden states advance through
+        # every layer in order, so skipping the forward would feed the next
+        # layer raw embeddings and corrupt its Hessians. Only the GPTQ (and
+        # the write) is skipped for an already-staged layer.
+        staged = (stage / f"layers.{i}.safetensors").exists()
         layer = materialize(i)
         lt = cfg.layer_types[i]
         with torch.no_grad():
@@ -393,6 +398,9 @@ def main():
         stats.flush()
         free(layer)
         got = stats.take_layer(i)
+        if staged:
+            print(f"layer {i:2d}: already staged, forward only", flush=True)
+            continue
         out = {}
         for kind, tname in (("up", names["up"]), ("down", names["down"])):
             if not got[kind]:
