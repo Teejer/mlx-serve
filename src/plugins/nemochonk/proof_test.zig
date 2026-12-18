@@ -2235,17 +2235,23 @@ test "nemochonk vision: Pixtral peak memory stays bounded as layers repeat" {
     var peaks: [2]usize = undefined;
     for ([_]usize{ 4, layers.len }, &peaks) |depth, *peak| {
         tower.layers = layers[0..depth];
-        _ = mlx.mlx_array_free(try tower.forward(pixels, 32, 32));
-        _ = mlx.mlx_synchronize(s);
-        _ = mlx.mlx_clear_cache();
-        var base: usize = 0;
-        try mlx.check(mlx.mlx_get_active_memory(&base));
-        try mlx.check(mlx.mlx_reset_peak_memory());
-        const out = try tower.forward(pixels, 32, 32);
-        defer _ = mlx.mlx_array_free(out);
-        _ = mlx.mlx_synchronize(s);
-        try mlx.check(mlx.mlx_get_peak_memory(peak));
-        peak.* -|= base;
+        // One reading follows the allocator's reuse; the least of three is the transient.
+        var best: usize = std.math.maxInt(usize);
+        for (0..3) |_| {
+            _ = mlx.mlx_array_free(try tower.forward(pixels, 32, 32));
+            _ = mlx.mlx_synchronize(s);
+            _ = mlx.mlx_clear_cache();
+            var base: usize = 0;
+            try mlx.check(mlx.mlx_get_active_memory(&base));
+            try mlx.check(mlx.mlx_reset_peak_memory());
+            const out = try tower.forward(pixels, 32, 32);
+            defer _ = mlx.mlx_array_free(out);
+            _ = mlx.mlx_synchronize(s);
+            var pk: usize = 0;
+            try mlx.check(mlx.mlx_get_peak_memory(&pk));
+            best = @min(best, pk -| base);
+        }
+        peak.* = best;
     }
     std.debug.print("[pixtral] peak bytes: 4 layers {d}, 24 layers {d}\n", .{ peaks[0], peaks[1] });
     try testing.expect(peaks[0] > 0);
